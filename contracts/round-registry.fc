@@ -1,0 +1,109 @@
+;; Stage 2 foundation: bounded round membership and a future masterchain seed.
+;; Sandbox only: no admission fees, GLC custody, VRF receipts or settlement yet.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice, int) rg_ld(slice s, int n) asm( -> 1 0) "LDUX";
+(slice, slice) load_msg_addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(int, int) parse_std_addr(slice s) asm "REWRITESTDADDR";
+(slice, cell) load_dict(slice s) asm( -> 1 0) "LDDICT";
+builder rg_st(builder b,int n,int len) asm(n b len) "STUX";
+builder store_dict(builder b,cell c) asm(c b) "STDICT";
+builder store_ref(builder b,cell c) asm(c b) "STREF";
+int slice_bits(slice s) asm "SBITS";
+int slice_refs(slice s) asm "SREFS";
+int now() asm "NOW";
+int cell_hash(cell c) asm "HASHCU";
+tuple latest() asm "PREVMCBLOCKS";
+tuple latest100() asm "PREVMCBLOCKS_100";
+int tlen(tuple t) asm "TLEN";
+(cell,int) udict_get_ref?(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell udict_set_ref(cell d,int len,int key,cell value) asm(value key d len) "DICTUSETREF";
+
+;; get_round: round id, starts, ends, count, phase, checkpoint, block root,
+;; member dictionary (address hash -> public key cell).
+;; phase 0: open by clock, 1: membership sealed, 2: bound seed.
+(int,int,int,int,int,int,int,cell) state() {
+ slice s = begin_parse(get_data());
+ int id = s~rg_ld(32);
+ int starts = s~rg_ld(32);
+ int ends = s~rg_ld(32);
+ int count = s~rg_ld(16);
+ int phase = s~rg_ld(8);
+ int checkpoint = s~rg_ld(32);
+ int block_hash = s~rg_ld(256);
+ cell members = s~load_dict();
+ return (id,starts,ends,count,phase,checkpoint,block_hash,members);
+}
+() save(int id,int starts,int ends,int count,int phase,int checkpoint,int block_hash,cell members) impure {
+ set_data(begin_cell().rg_st(id,32).rg_st(starts,32).rg_st(ends,32).rg_st(count,16).rg_st(phase,8).rg_st(checkpoint,32).rg_st(block_hash,256).store_dict(members).end_cell());
+}
+(int,int,int,int,int,int,int,cell) get_round() method_id { return state(); }
+(int,int) get_member(slice owner) method_id {
+ (int wc,int key) = parse_std_addr(owner);
+ throw_unless(70,wc == 0);
+ (int id,int starts,int ends,int count,int phase,int checkpoint,int block_hash,cell members) = state();
+ (cell entry,int ok) = udict_get_ref?(members,256,key);
+ if (ok == 0) { return (0,0); }
+ slice e = begin_parse(entry);
+ return (-1,e~rg_ld(256));
+}
+int get_shuffle_seed() method_id {
+ (int id,int starts,int ends,int count,int phase,int checkpoint,int block_hash,cell members) = state();
+ throw_unless(75,phase == 2);
+ ;; Seal both block hash and canonical membership dictionary.
+ cell snapshot = begin_cell().store_dict(members).end_cell();
+ return cell_hash(begin_cell().rg_st(0x474c4332,32).rg_st(id,32).rg_st(checkpoint,32).rg_st(block_hash,256).rg_st(cell_hash(snapshot),256).end_cell());
+}
+() recv_internal(int value,cell msg,slice body) impure {
+ if (slice_bits(body) == 0) { return (); }
+ slice hdr = begin_parse(msg);
+ int flags = hdr~rg_ld(4);
+ if (flags & 1) { return (); }
+ slice sender = hdr~load_msg_addr();
+ (int wc,int key) = parse_std_addr(sender);
+ throw_unless(70,wc == 0);
+ (int id,int starts,int ends,int count,int phase,int checkpoint,int block_hash,cell members) = state();
+ throw_unless(71,starts < ends);
+ int op = body~rg_ld(32);
+ if (op == 1) {
+   throw_unless(72,(phase == 0) & (now() >= starts) & (now() < ends));
+   throw_unless(73,(slice_bits(body) == 256) & (slice_refs(body) == 0));
+   int pk = body~rg_ld(256);
+   throw_unless(73,pk != 0);
+   (cell old,int exists) = udict_get_ref?(members,256,key);
+   throw_unless(74,exists == 0);
+   throw_unless(76,count < 1000);
+   members = udict_set_ref(members,256,key,begin_cell().rg_st(pk,256).end_cell());
+   save(id,starts,ends,count + 1,phase,checkpoint,block_hash,members);
+   return ();
+ }
+ throw_unless(73,(slice_bits(body) == 0) & (slice_refs(body) == 0));
+ if (op == 2) {
+   throw_unless(72,(phase == 0) & (now() >= ends));
+   tuple top = at(latest(),0);
+   int head = at(top,2);
+   int checkpoint = ((head + 101) / 100) * 100;
+   save(id,starts,ends,count,1,checkpoint,0,members);
+   return ();
+ }
+ if (op == 3) {
+   throw_unless(75,phase == 1);
+   tuple t = latest100();
+   int i = 0;
+   while (i < tlen(t)) {
+     tuple row = at(t,i);
+     int seq = at(row,2);
+     if (seq == checkpoint) {
+       int root = at(row,3);
+       save(id,starts,ends,count,2,checkpoint,root,members);
+       return ();
+     }
+     i += 1;
+   }
+   throw(77);
+ }
+ throw(78);
+}

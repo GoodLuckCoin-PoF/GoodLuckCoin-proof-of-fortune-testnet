@@ -1,0 +1,10 @@
+import {Address} from '@ton/core';
+import {readFile} from 'node:fs/promises';
+import {createStage2Rpc} from '../server/stage2-rpc.mjs';
+import {payoutEvidence} from '../server/stage25-payout-proof.mjs';
+import {op,tonConnectMessage} from '../src/stage2-sdk.mjs';
+if(process.env.GLC_STAGE2_NETWORK!=='testnet')throw Error('Testnet only');
+const raw=process.argv[2];if(!/^\d{1,20}$/.test(raw||''))throw Error('Supply query ID');
+const vault=Address.parse(process.env.GLC_STAGE2_VAULT),art=JSON.parse(await readFile('public/stage2-contracts.json'));
+const e=await payoutEvidence(createStage2Rpc(),art,vault,BigInt(raw));
+console.log(JSON.stringify({...e,...(e.status==='delivered'?{adminMessage:tonConnectMessage(vault,100000000n,op(11).storeUint(BigInt(raw),64).storeBuffer(Buffer.from(e.trace,'hex')).endCell())}:{})},null,2));

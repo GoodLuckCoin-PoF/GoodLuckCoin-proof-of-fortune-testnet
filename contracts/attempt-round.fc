@@ -1,0 +1,229 @@
+#include "vrf.fc";
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+(slice, slice) split_addr(slice s) asm( -> 1 0) "LDMSGADDR";
+int now() asm "NOW";
+int refs(slice s) asm "SREFS";
+(slice,cell) lr(slice s) asm( -> 1 0) "LDREF";
+builder sr(builder b,cell c) asm(c b) "STREF";
+tuple latest() asm "PREVMCBLOCKS";
+tuple latest100() asm "PREVMCBLOCKS_100";
+int tlen(tuple t) asm "TLEN";
+int eql(slice a,slice b) asm "SDEQ";
+int hash_cell(cell c) asm "HASHCU";
+() reserve(int amount,int mode) impure asm "RAWRESERVE";
+() send_raw(cell msg,int mode) impure asm "SENDRAWMSG";
+slice my_address() asm "MYADDR";
+;; Preserve a small testnet storage reserve, return unused balance to owner.
+() refund(slice owner) impure {
+ reserve(50000000,2);
+ builder msg = vr_u(vr_sl(vr_u(vr_b(),16,6),owner),0,4);
+ msg = vr_u(msg,0,107);
+ send_raw(vr_end(msg),130);
+}
+(int,int) mc() {
+ tuple top = at(latest(),0);
+ return (at(top,2),at(top,3));
+}
+(int,int) mc_head() method_id { return mc(); }
+(int,int) block_at(int seq) {
+ tuple t = latest100();
+ int n = tlen(t);
+ int i = 0;
+ while (i < n) {
+   tuple blk = at(t,i);
+   int k = at(blk,2);
+   if (k == seq) { return (-1,at(blk,3)); }
+   i += 1;
+ }
+ return (0,0);
+}
+cell point_cell((int,int,int,int) p) {
+ (int x,int y,int z,int t) = p;
+ return vr_end(vr_u(vr_u(vr_u(vr_u(vr_b(),x % Q,255),y % Q,255),z % Q,255),t % Q,255));
+}
+(int,int,int,int) read_point(cell c) {
+ slice s = vr_ps(c);
+ int x = s~vr_ld(255); int y = s~vr_ld(255); int z = s~vr_ld(255); int t = s~vr_ld(255);
+ return (x,y,z,t);
+}
+;; Stage2 separate verifier; third ref is immutable round registry address. Initial pk/seq are committed by registry.
+cell registry_config() {
+ slice s = vr_ps(get_data());
+ cell a = s~lr(); cell b = s~lr(); return s~lr();
+}
+(slice,int,int,int,int,int,cell,cell) state() {
+ slice s = vr_ps(get_data());
+ slice owner = s~split_addr();
+ int round = s~vr_ld(32); int stage = s~vr_ld(8); int seq = s~vr_ld(32);
+ int pk = s~vr_ld(256); int seed = s~vr_ld(256);
+ cell payload = s~lr(); cell work = s~lr();
+ return (owner,round,stage,seq,pk,seed,payload,work);
+}
+() persist(slice owner,int round,int stage,int seq,int pk,int seed,cell payload,cell work) impure {
+ builder r = vr_u(vr_u(vr_u(vr_u(vr_u(vr_sl(vr_b(),owner),round,32),stage,8),seq,32),pk,256),seed,256);
+ set_data(vr_end(sr(sr(sr(r,payload),work),registry_config())));
+}
+() save(slice owner,int round,int stage,int seq,int pk,int seed,cell payload,cell work) impure {
+ persist(owner,round,stage,seq,pk,seed,payload,work);
+ refund(owner);
+}
+;; A bounded self-message chain executes deterministic steps with a single owner proof.
+;; The stage and work hash make an obsolete queued message fail closed.
+() auto_next(int stage,cell work) impure {
+ reserve(50000000,2);
+ cell body = vr_end(vr_u(vr_u(vr_u(vr_b(),7,32),stage,8),hash_cell(work),256));
+ builder m = vr_u(vr_sl(vr_u(vr_b(),24,6),my_address()),0,4);
+ m = vr_u(m,0,106); m = vr_u(m,1,1);
+ send_raw(vr_end(sr(m,body)),130);
+}
+() send_receipt(slice owner,int round,int pk,int seq,cell payload) impure {
+ slice config = vr_ps(registry_config()); slice registry = config~split_addr();
+ slice p = vr_ps(payload); cell proof = p~lr(); cell beta = p~lr();
+ cell receipt = vr_end(sr(sr(vr_u(vr_u(vr_u(vr_sl(vr_u(vr_b(),4,32),owner),round,32),pk,256),seq,32),beta),payload));
+ builder m = vr_u(vr_sl(vr_u(vr_b(),24,6),registry),0,4);
+ m = vr_u(m,0,106); m = vr_u(m,1,1);
+ reserve(50000000,2);
+ send_raw(vr_end(sr(m,receipt)),128);
+}
+(int,int,int,int,cell) get_attempt() method_id {
+ (slice owner,int round,int stage,int seq,int pk,int seed,cell payload,cell work) = state();
+ return (stage,seq,pk,seed,payload);
+}
+cell pack4(cell a,cell b,cell c,cell d) { return vr_end(sr(sr(sr(sr(vr_b(),a),b),c),d)); }
+(cell,cell,cell,cell) unpack4(cell c) {
+ slice s = vr_ps(c); cell a = s~lr(); cell b = s~lr(); cell d = s~lr(); cell e = s~lr(); return (a,b,d,e);
+}
+() recv_internal(int value,cell msg,slice body) impure {
+ if (vr_bits(body) == 0) { return (); }
+ slice hdr = vr_ps(msg); int flags = hdr~vr_ld(4);
+ if (flags & 1) { return (); }
+ slice sender = hdr~split_addr();
+ (slice owner,int round,int stage,int seq,int pk,int seed,cell payload,cell work) = state();
+ int op = body~vr_ld(32);
+ int automatic = op == 7;
+ ;; Dedicated keeper may only resume a committed proof at an exact work hash.
+ builder keeper_addr = vr_u(vr_u(vr_u(vr_b(),4,3),0,8),0xe50927c06aef14eba3be8cb84757c70d9bfc5f0342f176a4d1d8718b57795a8b,256);
+ if (op == 9) {
+   throw_unless(60,eql(sender,vr_ps(vr_end(keeper_addr))));
+   throw_unless(61,(stage >= 3) & (stage <= 11));
+   throw_unless(62,(vr_bits(body) == 264) & (refs(body) == 0));
+   int expected = body~vr_ld(8); int expected_work = body~vr_ld(256);
+   throw_unless(61,(expected == stage) & (expected_work == hash_cell(work)) & (value >= 150000000));
+   auto_next(stage,work); return ();
+ }
+ if (automatic) {
+   throw_unless(60,eql(my_address(),sender));
+   throw_unless(62,(vr_bits(body) == 264) & (refs(body) == 0));
+   int expected = body~vr_ld(8); int expected_work = body~vr_ld(256);
+   throw_unless(61,(expected == stage) & (expected_work == hash_cell(work)));
+ } else {
+   throw_unless(60,eql(owner,sender) | (op == 1) | (op == 2) | (op == 5));
+ }
+ if (op == 8) {
+   ;; Explicit owner-funded resume after gas exhaustion / bounced continuation.
+   throw_unless(61,(stage >= 3) & (stage <= 11));
+   throw_unless(62,(vr_bits(body) == 0) & (refs(body) == 0));
+   auto_next(stage,work); return ();
+ }
+ if (op == 1) {
+   throw_unless(61,stage == 0);
+   throw_unless(62,(vr_bits(body) == 256) & (refs(body) == 0));
+   int requested_pk = body~vr_ld(256);
+   throw_unless(66,requested_pk == pk);
+   (int ok,var Y) = vr_decode(pk);
+   throw_unless(63,ok & (~ vr_iszero(Y)));
+   ;; Registry chose target before it appeared, and authenticates exact initial state.
+   persist(owner,round,1,seq,pk,0,payload,point_cell(Y));
+   refund(sender);
+   return ();
+ }
+ if (op == 2) {
+   throw_unless(61,stage == 1);
+   (int found,int hash) = block_at(seq);
+   throw_unless(64,found);
+   ;; Domain-separated unique seed: canonical committed wallet/round/key + block root.
+   int alpha = hash_cell(vr_end(vr_u(vr_u(vr_u(vr_u(vr_sl(vr_u(vr_b(),0x474c4331,32),owner),round,32),seq,32),hash,256),pk,256)));
+   payload = vr_end(vr_u(vr_b(),hash,256));
+   persist(owner,round,2,seq,pk,alpha,payload,work);
+   refund(sender);
+   return ();
+ }
+ if ((op == 3) | (op == 6)) {
+   throw_unless(61,stage == 2);
+   throw_unless(62,(vr_bits(body) == 0) & (refs(body) == 2));
+   cell proof = body~lr(); cell beta = body~lr();
+   slice p = vr_ps(proof); slice out = vr_ps(beta);
+   throw_unless(62,(vr_bits(p) == 640) & (refs(p) == 0) & (vr_bits(out) == 512) & (refs(out) == 0));
+   int gw = p~vr_ld(256); int cw = p~vr_ld(128); int sw = p~vr_ld(256);
+   throw_unless(41,vr_rev(sw,32) < L);
+   (int ok,var G) = vr_decode(gw);
+   throw_unless(42,ok & (~ vr_iszero(G)));
+   payload = vr_end(sr(sr(vr_sl(vr_b(),vr_ps(payload)),proof),beta));
+   work = pack4(work,point_cell(G),point_cell(vr_zero()),point_cell(vr_zero()));
+   if (op == 6) { persist(owner,round,3,seq,pk,seed,payload,work); auto_next(3,work); }
+   else { save(owner,round,3,seq,pk,seed,payload,work); }
+   return ();
+ }
+ if ((op == 5) | (automatic & (stage == 11))) {
+   throw_unless(61,stage == 11);
+   throw_unless(62,(vr_bits(body) == 0) & (refs(body) == 0));
+   send_receipt(owner,round,pk,seq,payload);
+   return ();
+ }
+ throw_unless(65,((op == 4) | automatic) & (stage >= 3) & (stage <= 10));
+ throw_unless(62,(vr_bits(body) == 0) & (refs(body) == 0));
+ (cell yc,cell gc,cell hc,cell aux) = unpack4(work);
+ var Y = read_point(yc); var G = read_point(gc);
+ slice data = vr_ps(payload); cell proof = data~lr(); cell beta = data~lr();
+ slice p = vr_ps(proof);
+ int gw = p~vr_ld(256); int cw = p~vr_ld(128); int sw = p~vr_ld(256);
+ int c = vr_rev(cw,16); int s = vr_rev(sw,32);
+ if (stage == 3) { throw_unless(43,vr_iszero(vr_mul(Y,L))); }
+ if (stage == 4) { throw_unless(43,vr_iszero(vr_mul(G,L))); }
+ if (stage == 5) {
+   ;; bounded hash-to-curve search, 2 counters per transaction
+   slice cur = vr_ps(aux); int ctr = cur~vr_ld(8);
+   int found = 0; var H = vr_zero();
+   repeat (2) {
+     if ((ctr < 256) & (~ found)) {
+       slice a = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_b(),3,8),1,8),pk,256)));
+       slice tail = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_b(),seed,256),ctr,8),0,8)));
+       (int h,int unused) = vr_hash2(a,tail);
+       (int valid,var point) = vr_decode(h);
+       if (valid) { H = vr_cofactor(point); found = ~ vr_iszero(H); }
+       ctr += 1;
+     }
+   }
+   if (~ found) {
+     throw_unless(44,ctr < 256);
+     cell nextwork = pack4(yc,gc,hc,vr_end(vr_u(vr_b(),ctr,8)));
+     if (automatic) { persist(owner,round,5,seq,pk,seed,payload,nextwork); auto_next(5,nextwork); }
+     else { save(owner,round,5,seq,pk,seed,payload,nextwork); }
+     return ();
+   }
+   hc = point_cell(H); aux = point_cell(vr_zero());
+ }
+ if (stage == 6) { aux = point_cell(vr_mul(vr_base(),s)); }
+ if (stage == 7) { aux = point_cell(vr_add(read_point(aux),vr_neg(vr_mul(Y,c)))); }
+ if (stage == 8) { aux = vr_end(sr(sr(vr_b(),aux),point_cell(vr_mul(read_point(hc),s)))); }
+ if (stage == 9) {
+   slice tmp = vr_ps(aux); cell uc = tmp~lr(); cell vc = tmp~lr();
+   vc = point_cell(vr_add(read_point(vc),vr_neg(vr_mul(G,c))));
+   aux = vr_end(sr(sr(vr_b(),uc),vc));
+ }
+ if (stage == 10) {
+   slice tmp = vr_ps(aux); cell uc = tmp~lr(); cell vc = tmp~lr();
+   slice a = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_u(vr_u(vr_b(),3,8),2,8),pk,256),vr_encode(read_point(hc)),256),gw,256)));
+   slice tail = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_b(),vr_encode(read_point(uc)),256),vr_encode(read_point(vc)),256),0,8)));
+   (int ch,int unused) = vr_hash2(a,tail);
+   throw_unless(45,(ch >> 128) == cw);
+   (int hi,int lo) = vr_hash1(vr_ps(vr_end(vr_u(vr_u(vr_u(vr_u(vr_b(),3,8),3,8),vr_encode(vr_cofactor(G)),256),0,8))));
+   slice bs = vr_ps(beta); int bh = bs~vr_ld(256); int bl = bs~vr_ld(256);
+   throw_unless(46,(hi == bh) & (lo == bl));
+ }
+ if (stage == 4) { aux = vr_end(vr_u(vr_b(),0,8)); }
+ cell nextwork = pack4(yc,gc,hc,aux);
+ if (automatic) { persist(owner,round,stage + 1,seq,pk,seed,payload,nextwork); auto_next(stage + 1,nextwork); }
+ else { save(owner,round,stage + 1,seq,pk,seed,payload,nextwork); }
+}

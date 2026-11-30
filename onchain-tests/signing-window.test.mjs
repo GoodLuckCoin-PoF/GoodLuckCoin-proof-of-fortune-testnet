@@ -1,0 +1,24 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {Blockchain} from '@ton/sandbox';
+import {Address,beginCell,contractAddress,toNano} from '@ton/core';
+import {vaultInit,roundInit,roundWindow,addrKey,op} from '../src/stage2-sdk.mjs';
+const art=JSON.parse(readFileSync('public/stage2-contracts.json'));
+test('new canonical Vault agrees with SDK 120 second registry; old five-minute init differs',async()=>{
+ const b=await Blockchain.create();const id=1500001,{start,end}=roundWindow(id);b.now=start;
+ const admin=await b.treasury('window-admin'),master=await b.treasury('window-master'),jet=await b.treasury('window-wallet');
+ const vi=vaultInit(art,admin.address,master.address),v=contractAddress(0,vi);
+ const r=roundInit(art,v,id,0n),addr=contractAddress(0,r);
+ const p=r.data.beginParse();p.loadRef();const work=p.loadRef().beginParse();assert.equal(work.loadUint(32),120);
+ const oldWork=beginCell().storeUint(300,32).storeSlice(work).endCell();
+ const d=r.data.beginParse();const a=d.loadRef();d.loadRef();
+ const old=contractAddress(0,{code:r.code,data:beginCell().storeSlice(d).storeRef(a).storeRef(oldWork).endCell()});
+ assert.ok(!old.equals(addr));
+ const send=async(body,init)=>{const t=await admin.send({to:v,value:toNano('0.5'),body,init});return t.transactions.find(x=>x.inMessage?.info.type==='internal'&&x.inMessage.info.dest.equals(v)).description.computePhase.exitCode;};
+ assert.equal(await send(op(1).storeAddress(jet.address).endCell(),vi),0);
+ const expected=(await b.runGetMethod(v,'get_expected_round',[{type:'int',value:BigInt(id)}])).stackReader.readBigNumber();
+ assert.equal(expected,addrKey(addr));
+ assert.equal(await send(op(3).storeUint(id,32).storeBuffer(old.hash).storeUint(start,32).storeUint(end,32).endCell()),120);
+ assert.equal(await send(op(3).storeUint(id,32).storeBuffer(addr.hash).storeUint(start,32).storeUint(end,32).endCell()),120);
+});

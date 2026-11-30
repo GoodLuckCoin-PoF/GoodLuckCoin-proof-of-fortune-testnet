@@ -1,0 +1,53 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {compileFunc} from '@ton-community/func-js';
+import {Blockchain} from '@ton/sandbox';
+import {Cell,beginCell,contractAddress,toNano,Dictionary} from '@ton/core';
+import {roundWindow,roundInit} from './src/stage2-sdk.mjs';
+const U=1000000000n,op=n=>beginCell().storeUint(n,32);
+const compile=async f=>{const c=await compileFunc({targets:[f],sources:p=>readFileSync('contracts/'+p,'utf8')});if(c.status!=='ok')throw Error(c.message);return {codeBoc:c.codeBoc,codeHash:Cell.fromBase64(c.codeBoc).hash().toString('hex')}};
+const art={vault:await compile('round-vault.fc'),round:await compile('round-live.fc'),attempt:await compile('attempt-round.fc')};
+const stakeBonus=process.env.GLC_TEST_BONUS==='split'?10n:20n,earnedBonus=20n-stakeBonus;
+test('admin fee changes, funded verification, repeat prevention, 10 GLC minimum',async()=>{
+ const b=await Blockchain.create();b.now=roundWindow(41667).start;const admin=await b.treasury('admin'),master=await b.treasury('master'),jet=await b.treasury('jet'),user=await b.treasury('first'),renew=await b.treasury('renew'),banned=await b.treasury('early-ban'),rich=await b.treasury('rich');
+ const id=41667,{start,end}=roundWindow(id);b.now=start;
+ const profiles=Dictionary.empty(Dictionary.Keys.BigUint(256),Dictionary.Values.Cell());
+ const key=w=>BigInt('0x'+w.address.hash.toString('hex'));
+ function profile(exp,ban,earned=5n*U){return beginCell().storeUint(0,16).storeUint(0,8).storeUint(0,32).storeUint(0,32).storeBit(ban).storeUint(exp,32).storeUint(20n*U,120).storeUint(earned,120).storeUint(0,32).storeBit(0).storeUint(0,8).storeUint(0,32).storeUint(0,64).endCell();}
+ profiles.set(key(renew),profile(start-1,false));profiles.set(key(banned),profile(start+86400,true));profiles.set(key(rich),profile(start+86400,false,5000n*U));
+ const c=Cell.fromBase64(art.vault.codeBoc),cfg=beginCell().storeAddress(admin.address).storeAddress(master.address).storeAddress(null).storeBit(0).storeRef(Cell.fromBase64(art.round.codeBoc)).storeRef(Cell.fromBase64(art.attempt.codeBoc)).endCell();
+ const data=beginCell().storeUint(0,120).storeUint(0,120).storeUint(0,120).storeUint(0,64).storeRef(cfg).storeDict(profiles).storeDict(null).storeDict(null).storeUint(0,32).storeUint(0,32).storeUint(0,256).endCell(),vault=contractAddress(0,{code:c,data});
+ const send=async(w,to,body,init)=>{const r=await w.send({to,value:toNano('0.5'),body:body.endCell(),init});return r.transactions.find(t=>t.inMessage?.info.type==='internal'&&t.inMessage.info.dest.equals(to)).description.computePhase.exitCode};
+ assert.equal(await send(admin,vault,op(1).storeAddress(jet.address),{code:c,data}),0);
+ const registry=contractAddress(0,roundInit(art,vault,id,0n));
+
+ const verify=(w,fee=100000000n)=>send(w,vault,op(5).storeUint(0,32).storeUint(fee,64));
+ const setFee=(w,prev,next)=>send(w,vault,op(21).storeUint(prev,64).storeUint(next,64));
+ const fee=async()=> (await b.runGetMethod(vault,'get_verification_fee')).stackReader.readBigNumber();
+ const roundFee=async()=>{const s=(await b.runGetMethod(vault,'get_round_fees',[{type:'int',value:BigInt(id)}])).stackReader;s.readBigNumber();return s.readBigNumber()};
+ assert.equal(await fee(),100000000n);
+ assert.equal(await setFee(user,100000000n,200000000n),113);
+ assert.equal(await setFee(admin,100000000n,200000000n),0);
+ assert.equal(await fee(),200000000n);
+ assert.equal(await setFee(admin,100000000n,1n),117);
+ assert.equal(await setFee(admin,200000000n,100000000001n),117);
+ assert.equal(await send(admin,vault,op(4).storeBit(1)),0);assert.equal(await fee(),200000000n);
+ assert.equal(await send(admin,vault,op(4).storeBit(0)),0);assert.equal(await fee(),200000000n);
+ assert.equal(await verify(user),117);
+
+ const get=async w=>{const s=(await b.runGetMethod(vault,'get_profile',[{type:'slice',cell:beginCell().storeAddress(w.address).endCell()}])).stackReader;return Array.from({length:13},()=>s.readBigNumber())};
+ const reserve=async()=> (await b.runGetMethod(vault,'get_funds')).stackReader.readBigNumber();
+ assert.equal(await verify(user,200000000n),119);assert.equal((await get(user))[6],0n);assert.equal((await get(user))[7],0n);
+ assert.equal(await send(jet,vault,op(0x7362d09c).storeUint(1,64).storeCoins(40n*U).storeAddress(admin.address).storeBit(0).storeUint(0x474c4352,32)),0);
+ assert.equal(await verify(user,200000000n),0);assert.equal((await get(user))[6],stakeBonus*U);assert.equal((await get(user))[7],earnedBonus*U);assert.equal(await reserve(),20n*U);
+ assert.equal(await verify(user,200000000n),118);assert.equal((await get(user))[6],stakeBonus*U);assert.equal((await get(user))[7],earnedBonus*U);assert.equal(await reserve(),20n*U);
+ assert.equal(await setFee(admin,200000000n,50000000n),0);assert.equal(await fee(),50000000n);assert.equal(await verify(renew,200000000n),117);
+ assert.equal(await setFee(admin,50000000n,0n),0);assert.equal(await fee(),0n);
+ assert.equal(await verify(renew,0n),0);assert.equal((await get(renew))[7],(5n+earnedBonus)*U);assert.equal((await get(renew))[6],(20n+stakeBonus)*U);assert.equal(await reserve(),0n);
+ assert.equal(await verify(banned,0n),0);assert.equal((await get(banned))[7],5n*U);assert.equal((await get(banned))[6],20n*U);assert.equal(await reserve(),0n);
+ assert.equal(await send(rich,vault,op(8).storeUint(9n*U,120)),119);
+ assert.equal((await get(rich))[7],5000n*U);
+ assert.equal(await send(rich,vault,op(8).storeUint(5000n*U,120)),0);
+ assert.equal((await get(rich))[7],0n);
+});

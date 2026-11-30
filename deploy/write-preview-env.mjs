@@ -1,0 +1,10 @@
+import {writeFileSync} from 'node:fs';
+const [out,vault,port]=process.argv.slice(2);
+if(process.env.GLC_STAGE2_NETWORK!=='testnet'||process.env.GLC_STAGE2_TOKEN_DECIMALS!=='9'||!/^0:[a-f0-9]{64}$/.test(vault)||!/^\d{4,5}$/.test(port))throw Error('Invalid Testnet input');
+const names=['GLC_STAGE2_NETWORK','GLC_STAGE2_TOKEN_DECIMALS','GLC_STAGE2_ADMIN','GLC_STAGE2_MASTER','TONCENTER_TESTNET_API_KEY','GLC_TESTNET_BACKUP_RPC_URL','GLC_TESTNET_BACKUP_RPC_KEY','GLC_RPC_LOCK_PATH','GLC_STAGE2_ADMIN_READ_KEY','PUBLIC_ORIGIN','GLC_STORAGE_AUTOMATION','GLC_STORAGE_ENDPOINT','GLC_STORAGE_LOGIN','GLC_STORAGE_PASSWORD','GLC_STORAGE_PEER_ENDPOINT','GLC_STORAGE_PEER_LOGIN','GLC_STORAGE_PEER_PASSWORD','GLC_STORAGE_PEER_DOWNLOAD_DIR'];
+const values=Object.fromEntries(names.filter(k=>process.env[k]!==undefined).map(k=>[k,process.env[k]]));
+if(values.PUBLIC_ORIGIN!=='https://stage2.45-139-78-68.sslip.io'||!values.GLC_STAGE2_ADMIN_READ_KEY||!values.GLC_STAGE2_ADMIN||!values.GLC_STAGE2_MASTER)throw Error('Missing trusted configuration');
+if(values.GLC_STORAGE_AUTOMATION!=='1'||!values.GLC_STORAGE_ENDPOINT||!values.GLC_STORAGE_PEER_ENDPOINT||values.GLC_STORAGE_ENDPOINT===values.GLC_STORAGE_PEER_ENDPOINT||!values.GLC_STORAGE_PEER_DOWNLOAD_DIR)throw Error('Two Storage nodes must already be configured');
+Object.assign(values,{GLC_STAGE2_VAULT:vault,PORT:port,HOST:'127.0.0.1',GLC_STAGE26_CONTROL:'/var/lib/glc-stage28-keeper',GLC_STAGE26_OPERATOR_SEED_FILE:'/var/lib/glc-stage28-keeper/operator.seed',GLC_MAINTENANCE_ROOT:'/var/lib/glc-stage28-keeper/maintenance',GLC_ARCHIVE_DIR:'/var/lib/glc-stage28-keeper/archives'});
+if(Object.values(values).some(v=>/[\r\n"\\]/.test(v)))throw Error('Unsupported environment format');
+writeFileSync(out,Object.entries(values).map(([k,v])=>k+'="'+v+'"\n').join(''),{flag:'wx',mode:0o600});

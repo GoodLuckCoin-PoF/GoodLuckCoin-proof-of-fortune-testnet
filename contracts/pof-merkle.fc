@@ -1,0 +1,41 @@
+;; PoF v1: domain-separated TON cell Merkle roots, order by ascending raw wallet.
+;; Leaf TON cell hash: domain:uint32, kind:uint8, owner:uint256, optional value ref.
+;; Internal node hash: domain:uint32, kind:uint8, left:uint256, right:uint256.
+int pof_root(cell pool,int n,int kind) {
+ cell level = null(); cell rest = pool; int i = 0;
+ repeat(n) {
+  (rest,int owner,slice v,int found) = pop_int(rest,256); throw_unless(90,found);
+  slice entry = begin_parse(v~load_ref()); entry~ld(16); cell beta = entry~load_ref();
+  slice b = begin_parse(beta); b~ld(256); b~ld(256);
+  slice meta = begin_parse(b~load_ref());
+  int pk = meta~ld(256); meta~ld(32); int seed = meta~ld(256); meta~ld(256); meta~ld(64);
+  cell proof = meta~load_ref();
+  builder leaf = begin_cell().st(0x504f4c31,32).st(kind,8).st(owner,256);
+  if (kind == 3) { leaf = leaf.store_ref(proof); }
+  if (kind == 4) { leaf = leaf.store_ref(begin_cell().st(seed,256).end_cell()); }
+  if (kind == 5) { leaf = leaf.store_ref(begin_cell().st(pk,256).end_cell()); }
+  ;; Output only, no evidence ref, for kind 2.
+  if (kind == 2) {
+   slice output = begin_parse(beta); int lo = output~ld(256); int hi = output~ld(256);
+   leaf = begin_cell().st(0x504f4c31,32).st(kind,8).st(owner,256).store_ref(begin_cell().st(lo,256).st(hi,256).end_cell());
+  }
+  level = put(level,16,i,begin_cell().st(cell_hash(leaf.end_cell()),256).end_cell()); i += 1;
+ }
+ while(n > 1) {
+  int j = 0; cell next = null();
+  while(j < n) {
+   (cell l,int ok) = lookup(level,16,j); throw_unless(90,ok);
+   (cell r,int ok2) = lookup(level,16,min(j + 1,n - 1)); throw_unless(90,ok2);
+   slice ls = begin_parse(l); slice rs = begin_parse(r);
+   int h = cell_hash(begin_cell().st(0x504f4e31,32).st(kind,8).st(ls~ld(256),256).st(rs~ld(256),256).end_cell());
+   next = put(next,16,j / 2,begin_cell().st(h,256).end_cell()); j += 2;
+  }
+  level = next; n = (n + 1) / 2;
+ }
+ (cell c,int ok) = lookup(level,16,0); throw_unless(90,ok);
+ slice s = begin_parse(c); return s~ld(256);
+}
+cell pof_roots(cell pool,int n) {
+ return begin_cell().st(pof_root(pool,n,1),256).st(pof_root(pool,n,2),256).st(pof_root(pool,n,3),256)
+ .store_ref(begin_cell().st(pof_root(pool,n,4),256).st(pof_root(pool,n,5),256).end_cell()).end_cell();
+}

@@ -1,0 +1,11 @@
+.stage2-miniapp .container { max-width: 432px; }
+.stage2-miniapp .card { min-width: 0; overflow-wrap: anywhere; }
+.stage2-miniapp .stack { gap: 16px; }
+.stage2-miniapp .balance-main strong { color: #8dcaff; font-size: 19px; }
+.stage2-miniapp .balance-amount { font-size: 30px; font-weight: 700; color: #8dcaff; }
+.stage2-miniapp .luck-panel { margin-top: 0; padding: 12px; border-radius: 10px; background: #101d2b; }
+.stage2-miniapp progress { width: 100%; }
+.stage2-miniapp code { overflow-wrap: anywhere; word-break: break-word; }
+.stage2-miniapp details { line-height: 1.6; }
+.stage2-miniapp summary { cursor: pointer; color: #8dcaff; }
+.stage2-miniapp .navigation button { flex: 1 1 0; max-width: 96px; }

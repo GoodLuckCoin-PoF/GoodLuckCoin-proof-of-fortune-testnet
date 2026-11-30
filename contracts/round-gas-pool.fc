@@ -1,0 +1,173 @@
+;; Canonical participant - funded registry balance; no externally chosen payment address.
+;; status 0 open, 1 finalized, 2 refunds frozen, 3 all refunds sent.
+(int,int,int,int,int,int,int,cell) pool_state() {
+ throw_unless (101,has_pool());
+ slice s = begin_parse(code_bundle()); s~ld(32); s~load_ref(); slice p = begin_parse(s~load_ref());
+ int pub = p~ld(256); int nonce = p~ld(32); int status = p~ld(2); int total = p~ld(64); int gross = p~ld(64); int refund = p~ld(64); int due = p~ld(64); cell todo = p~load_dict();
+ return (pub,nonce,status,total,gross,refund,due,todo);
+}
+() pool_save(int pub,int nonce,int status,int total,int gross,int refund,int due,cell todo) impure {
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ cell p = begin_cell().st(pub,256).st(nonce,32).st(status,2).st(total,64).st(gross,64).st(refund,64).st(due,64).store_dict(todo).end_cell();
+ cell bundle = begin_cell().st(0x474c5036,32).store_ref(code).store_ref(p).end_cell();
+ set_data(begin_cell().st(id,32).st(starts,32).st(ends,32).st(count,16).st(vc,16).st(phase,8).st(cp,32).st(root,256).store_dict(members).store_dict(verified).store_ref(bundle).store_ref(get_work()).end_cell());
+}
+(int,int,int,int,int,int) get_gas_pool() method_id {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ return (nonce,z,total,gross,refund,due);
+}
+int get_gas_operator() method_id {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state(); return pub;
+}
+() credit_pool() impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ throw_unless (101,z == 0); pool_save(pub,nonce,z,total + 2500000000,gross,refund,due,todo);
+}
+() mark_finalized() impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ if (z == 0) { pool_save(pub,nonce,1,total,gross,refund,due,todo); }
+}
+int pool_operator_archive(int sender) {
+ if (has_pool() == 0) { return 0; }
+ (int wc,int me) = parse_addr(my_address());
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ return (sender == me) & (z == 3);
+}
+() pool_send(slice target,int amount,cell body,cell init) impure {
+ builder m = begin_cell().st(24,6).store_slice(target).sc(amount);
+ if (is_null(init)) { m = m.st(0,106).st(1,1); }
+ else { m = m.st(0,105).st(1,1).st(1,1).store_ref(init).st(1,1); }
+ send_raw(m.store_ref(body).end_cell(),1);
+}
+int all_archived() {
+ (int timeout,int next,int gc,int processed,int stage,int prev,cell luck,cell pend,cell ranked,cell groups,int epoch,int base) = work_state();
+ if (stage != 4) { return 0; }
+ int i = 0; while (i < gc) { 
+  (cell c,int found) = lookup(groups,16,i); throw_unless (102,found);
+  (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag) = group_read(c);
+  if ((status == 2) & (bag == 0)) { return 0; } i += 1;
+ }
+ return -1;
+}
+;; Optional extra credited gas is recorded on the admitted member's own record.
+int member_credit(cell rec) {
+ slice m = begin_parse(rec); m~ld(256); m~ld(32); m~ld(64);
+ if (bits(m) == 0) { return 2500000000; }
+ throw_unless (101,bits(m) == 64); return m~ld(64);
+}
+() topup_pool(int key,int value) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ throw_unless (105,(z < 2) & (value >= 200000000) & (value <= 100000000000));
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ (cell rec,int found) = lookup(members,256,key); throw_unless (105,found);
+ slice m = begin_parse(rec); int pk = m~ld(256); int seq = m~ld(32); int q = m~ld(64);
+ int credit = value - 50000000;
+ members = put(members,256,key,begin_cell().st(pk,256).st(seq,32).st(q,64).st(member_credit(rec) + credit,64).store_ref(m~load_ref()).end_cell());
+ save(id,starts,ends,count,vc,phase,cp,root,members,verified,code);
+ pool_save(pub,nonce,z,total + credit,gross,refund,due,todo);
+}
+() replace_pool_operator(int next) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ throw_unless (105,(next != 0) & (nonce < 0xffffffff));
+ pool_save(next,nonce + 1,z,total,gross,refund,due,todo);
+}
+;; Caller-paid permissionless seal / refund. No ability to choose recipients or change shares.
+() finish_pool(int kind) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ if (kind == 3) {
+  throw_unless (105,z == 1); ;; authenticated Vault finalization is sufficient
+  int reserve = 50000000 + count * 15000000;
+  ;; If the pool was exhausted, an externally paid seal can still close at zero.
+  refund = min(total,max(0,balance() - reserve - 10000000));
+  if (refund == 0) { pool_save(pub,nonce,3,total,gross,0,0,null()); return (); }
+  pool_save(pub,nonce,2,total,gross,refund,refund,members); return ();
+ }
+ throw_unless (105,(kind == 4) & (z == 2) & (count > 0));
+ throw_unless (106,balance() >= due + 60000000);
+ repeat (8) {
+  if (is_null(todo) == 0) {
+   (todo,int recipient,slice v,int found) = pop_int(todo,256);
+   (cell rec,int exists) = lookup(members,256,recipient); throw_unless (102,exists);
+   int pay = is_null(todo) ? due : refund * member_credit(rec) / total;
+   due -= pay;
+   if (pay > 0) {
+    builder m = begin_cell().st(16,6).store_slice(std_address(recipient)).sc(pay).st(0,107);
+    send_raw(m.end_cell(),1);
+   }
+  }
+ }
+ raw_reserve(due + 50000000,0);
+ pool_save(pub,nonce,is_null(todo) ? 3 : 2,total,gross,refund,due,todo);
+}
+;; Signed direct external input: domain, slot, nonce, expiry, kind, owner key, body ref.
+;; The dedicated key is committed to StateInit by Vault. No keeper wallet needed.
+() recv_external(slice body) impure {
+ slice sig = body~ld_bits(512); cell payload = body~load_ref();
+ throw_unless (103,(bits(body) == 0) & (refs(body) == 0));
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ slice p = begin_parse(payload); int domain = p~ld(256); int round = p~ld(32); int seq = p~ld(32); int expiry = p~ld(32); int kind = p~ld(8); int owner = p~ld(256); cell call = p~load_ref();
+ (int wc,int me) = parse_addr(my_address());
+ throw_unless (103,(bits(p) == 0) & (refs(p) == 0) & (domain == me) & (round == id) & (seq == nonce) & (nonce < 0xffffffff) & (expiry >= now()) & (expiry <= now() + 120) & (total > 0));
+ throw_unless (104,check_sig(cell_hash(payload),sig,pub));
+ ;; Only an authenticated and fresh operator message can buy extra gas.
+ accept_message();
+ ;; Persist nonce before expensive validation: a signed invalid dispatch cannot be replayed for gas.
+ pool_save(pub,nonce + 1,z,total,gross,refund,due,todo); commit();
+ slice c = begin_parse(call); int op = c~ld(32);
+ if ((kind == 3) | (kind == 4)) {
+  throw_unless (105,(op == 0) & (bits(c) == 0) & (refs(c) == 0) & (owner == 0));
+  finish_pool(kind); return ();
+ }
+ ;; Independent archive binding: after ALL refunds, direct signed call, no forwarded gas.
+ if (kind == 5) {
+  throw_unless (105,(z == 3) & (due == 0) & (owner == 0) & (op == 19) & (bits(c) == 272) & (refs(c) == 0));
+  throw_unless (106,balance() >= 20000000);
+  election(19,me,c);
+  raw_reserve(10000000,0);
+  return ();
+ }
+ ;; Fast opening is signed, nonce-protected, and entirely local.
+ if ((kind == 0) & (op == 32)) {
+  throw_unless (105,(z == 0) & (owner == 0) & (now() >= ends));
+  throw_unless (106,balance() >= 120000000 + count * 15000000);
+  open_small_election(me,c);
+  raw_reserve(50000000 + count * 15000000,0);
+  return ();
+ }
+ throw_unless (105,(z < 2) & (kind <= 2));
+ int amount = 100000000; slice target = my_address(); cell init = null();
+ if (kind == 0) { 
+   throw_unless (105,owner == 0);
+   if (op == 22) { throw_unless (105,(z == 0) & (bits(c) == 256) & (refs(c) == 0)); amount = 180000000; }
+   elseif (op == 20) { throw_unless (105,(z == 0) & (now() >= ends) & (bits(c) == 16) & (refs(c) == 0)); amount = 180000000; }
+   elseif (op == 23) { throw_unless (105,(z == 0) & (now() >= ends) & (bits(c) == 1) & (refs(c) == 1)); amount = 180000000; }
+   elseif (op == 10) { throw_unless (105,(z == 0) & (phase == 2) & (bits(c) == 16) & (refs(c) == 0)); }
+   else {
+     throw_unless (105,(z == 0) & (now() >= ends) & (bits(c) == 0) & (refs(c) == 0));
+     (int timeout,int next,int gc,int processed,int stage,int prev,cell luck,cell pend,cell ranked,cell groups,int epoch,int base) = work_state();
+     throw_unless (105,((op == 2) & (phase == 0)) | ((op == 3) & (phase == 1)) | ((op == 16) & (phase == 1)) | ((op == 6) & (phase == 2) & (stage == 0)) | ((op == 7) & (phase == 2) & (stage == 1)) | ((op == 8) & (phase == 2) & (stage == 2)) | ((op == 9) & (phase == 2) & (stage == 3) & (epoch == 0)) | ((op == 14) & (phase == 2) & (stage == 3) & (epoch != 0)) | ((op == 15) & (((phase == 2) & (stage == 4)) | (phase == 3))));
+   }
+ } elseif (kind == 1) { 
+   throw_unless (105,(z == 0) & (phase == 0) & (now() < ends));
+   (cell rec,int found) = lookup(members,256,owner); throw_unless (105,found);
+   (cell done,int accepted) = lookup(verified,256,owner); throw_unless (105,accepted == 0);
+   slice m = begin_parse(rec); int pk = m~ld(256); int seedseq = m~ld(32);
+   cell ai = attempt_init(std_address(owner),id,pk,seedseq,code); target = std_address(cell_hash(ai));
+   if (op == 1) { throw_unless (105,(bits(c) == 256) & (refs(c) == 0)); throw_unless (105,c~ld(256) == pk); init = ai; }
+   elseif (op == 2) { throw_unless (105,(bits(c) == 0) & (refs(c) == 0)); }
+   elseif (op == 9) { throw_unless (105,(bits(c) == 264) & (refs(c) == 0)); amount = 180000000; }
+   else { throw (105); }
+ } else {
+   throw_unless (105,(z == 0) & (owner == 0) & (op == 18) & (bits(c) == 32) & (refs(c) == 0) & (now() >= ends) & ((id % 100) == 0));
+   throw_unless (105,c~ld(32) == id); target = ledger_address();
+ }
+ ;; Actual spendable balance, not cumulative dispatch, governs the round; returned value is reusable.
+ int floor = 50000000 + count * 15000000;
+ throw_unless (106,(gross <= 0xffffffffffffffff - amount) & (balance() >= amount + floor + 20000000));
+ accept_message();
+ pool_save(pub,nonce + 1,z,total,gross + amount,refund,due,todo);
+ raw_reserve(floor,0);
+ pool_send(target,amount,call,init);
+}

@@ -1,0 +1,42 @@
+.glc-blocks-page,.glc-admin-page{min-width:0;width:100%;font-variant-numeric:tabular-nums}
+.glc-block-hero{text-align:center}
+.glc-block-hero h1{color:#93caff;margin:0}
+.glc-filter-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+.glc-filter-grid label{display:grid;gap:5px;min-width:0;font-size:12px}
+.glc-filter-grid label:first-child{grid-column:1/-1}
+.glc-filter-grid input,.glc-user-search input{width:100%;min-width:0;box-sizing:border-box;font-size:14px}
+.glc-export-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.glc-export-grid button{min-width:0;min-height:42px;white-space:normal;line-height:1.3;font-size:13px;padding:10px 6px;justify-content:center}
+.glc-round-group{min-width:0}
+.glc-round-group h3{font-size:16px;margin:8px 0 0}
+.glc-round-group h3 small{font-size:12px;color:#a3aab4}
+.glc-block{min-width:0;border:1px solid #27394c;border-left:3px solid #319bff;border-radius:14px;padding:12px;background:#0d1726}
+.glc-block-title{display:grid!important;grid-template-columns:24px minmax(0,1fr) 20px;align-items:center;gap:10px;text-align:left;width:100%;border:0!important;box-shadow:none!important;background:transparent!important;padding:4px 0!important;min-height:44px}
+.glc-block-title span{min-width:0;display:grid;gap:4px}
+.glc-block-title strong{font-size:16px;overflow-wrap:anywhere}
+.glc-block-title small{font-size:12px;font-weight:400;color:#a8b1c0}
+.glc-block-title svg{color:#90c9fb;flex-shrink:0}
+.glc-turn{transform:rotate(180deg)}
+.glc-block-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+.glc-block-metrics>div,.glc-admin-metrics>div{min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:8px;min-height:70px;padding:10px;border:1px solid #2a3546;border-radius:10px;background:#10161e;box-sizing:border-box}
+.glc-block-metrics>div>small,.glc-admin-metrics small{font-size:12px;line-height:1.3;color:#aab3bf;overflow-wrap:anywhere}
+.glc-block-metrics>div>strong{font-size:21px;line-height:1.2;font-variant-numeric:tabular-nums}
+.glc-hash-metric{position:relative;grid-column:1/-1;min-height:64px!important;padding-right:42px!important}
+.glc-hash-metric button{position:absolute;right:8px;top:8px;min-height:32px!important;width:32px;padding:0!important;background:#1b2633!important;border:1px solid #33465a!important;box-shadow:none!important}
+.glc-hash-metric code{font-size:13px;overflow-wrap:anywhere;line-height:1.4}
+.glc-block-details{border-top:1px solid #293547;margin-top:14px;padding-top:14px}
+.glc-proof-field{min-width:0;display:grid;gap:6px}
+.glc-proof-field small{font-size:12px;color:#aab3bf}
+.glc-proof-field code,.glc-proof-field a{display:block;padding:10px;background:#080b10;border-radius:8px;overflow-wrap:anywhere;word-break:break-all;font-size:12px;line-height:1.5;min-width:0}
+.glc-result,.glc-user-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 0;border-top:1px solid #2b3540;min-width:0}
+.glc-result>span,.glc-user-row>div{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+.glc-result>b{font-size:15px;white-space:nowrap;color:#8dc9ff;text-align:right}
+.glc-result small,.glc-user-row small{font-size:12px;color:#aab3bf}
+.glc-participants{max-height:420px;overflow:auto}
+.glc-admin-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.glc-admin-metrics strong{font-size:17px;line-height:1.3;overflow-wrap:anywhere}
+.glc-user-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.glc-user-search button{min-width:0;padding:10px}
+.glc-user-balance{padding:8px;background:#0d1726;border-radius:9px;border:1px solid #27394c;text-align:right;min-width:105px!important;max-width:46vw;font-size:13px}
+@media(min-width:520px){.glc-filter-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.glc-filter-grid label:first-child{grid-column:auto}.glc-block-metrics{grid-template-columns:minmax(0,1.6fr) repeat(2,minmax(0,1fr))}.glc-hash-metric{grid-column:auto}.glc-export-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:350px){.glc-user-row{grid-template-columns:minmax(0,1fr)}.glc-user-balance{max-width:none;text-align:left}.glc-block{padding:9px}}

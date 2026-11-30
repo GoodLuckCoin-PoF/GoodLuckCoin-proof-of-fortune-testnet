@@ -1,0 +1,561 @@
+;; Stage2 economy: actual TEP - 74 notification / transfer protocol. Testnet only until token implementation verified.
+;; Admin is an external multisig. No token mint, no forced withdrawal or arbitrary credit.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice,int) ld(slice s,int n) asm( -> 1 0) "LDUX";
+(slice,int) coins(slice s) asm( -> 1 0) "LDGRAMS";
+(slice,slice) addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(slice,cell) lr(slice s) asm( -> 1 0) "LDREF";
+(slice,cell) ld_dict(slice s) asm( -> 1 0) "LDDICT";
+builder st(builder b,int n,int len) asm(n b len) "STUX";
+builder sc(builder b,int n) asm(b n) "STGRAMS";
+builder ss(builder b,slice s) asm(b s) "STSLICER";
+builder sr(builder b,cell c) asm(c b) "STREF";
+builder sd(builder b,cell c) asm(c b) "STDICT";
+(slice,slice) ld_bits(slice s,int n) asm( -> 1 0) "LDSLICEX";
+int check_sig(int h,slice sig,int pub) asm "CHKSIGNU";
+() accept_message() impure asm "ACCEPT";
+int bits(slice s) asm "SBITS";
+int cell_hash(cell c) asm "HASHCU";
+int refs(slice s) asm "SREFS";
+int eq(slice a,slice b) asm "SDEQ";
+(int,int) parse_addr(slice s) asm "REWRITESTDADDR";
+int now() asm "NOW";
+slice my_address() asm "MYADDR";
+int min(int a,int b) asm "MIN";
+int max(int a,int b) asm "MAX";
+(cell,int) lookup(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell put(cell d,int len,int key,cell v) asm(v key d len) "DICTUSETREF";
+(cell,int,slice,int) pop_int(cell d,int len) asm(-> 0 2 1 3) "DICTUREMMIN" "NULLSWAPIFNOT2";
+int is_null(cell c) asm "ISNULL";
+(cell,int) del(cell d,int len,int key) asm(key d len) "DICTUDEL";
+() send_raw(cell msg,int mode) impure asm "SENDRAWMSG";
+forall X -> X null() asm "PUSHNULL";
+slice std(int k)  { return begin_parse(begin_cell().st(4,3).st(0,8).st(k,256).end_cell()); } 
+;; Dedicated Testnet operator. Only success attestations and finalized archive links;
+;; never allowed to change fees, pause, withdraw reserves, or recover failed payouts.
+int keeper_key() method_id { return 0xe50927c06aef14eba3be8cb84757c70d9bfc5f0342f176a4d1d8718b57795a8b; }
+int token_unit()  {  return 1000000000;  }  ;; verify decimals against actual master before deployment
+() send(slice target,int amount,cell body,int bounce) impure  { 
+ builder m  =  begin_cell().st(bounce  ?  24  :  16,6).ss(target).sc(amount).st(0,106).st(1,1);
+ send_raw(m.sr(body).end_cell(),1);
+ } 
+;; The first user's internal message pays for canonical StateInit + the same authenticated grant.
+() send_init(slice target,int amount,cell init,cell body) impure {
+ builder m  =  begin_cell().st(24,6).ss(target).sc(amount).st(0,105).st(1,1).st(1,1).sr(init).st(1,1);
+ send_raw(m.sr(body).end_cell(),1);
+}
+int pool_pub(cell cfg) {
+ slice s = begin_parse(cfg); s~lr(); s~lr(); if (refs(s) == 0) { return 0; } slice k = begin_parse(s~lr()); int initial = k~ld(256); if (bits(k) == 256) { return k~ld(256); } return initial;
+}
+cell keep_pool(cell cfg,cell newcfg) {
+ int pub = pool_pub(cfg); if (pub == 0) { return newcfg; }
+ slice s = begin_parse(cfg); s~lr(); s~lr(); return begin_cell().ss(begin_parse(newcfg)).sr(s~lr()).end_cell();
+}
+(int,int,int,int,cell,cell,cell,cell,int,int,int) state();
+int get_pool_contribution() method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int a,int b,int h) = state();
+ return pool_pub(cfg) == 0 ? 0 : 2500000000;
+}
+cell empty()  {  return begin_cell().end_cell();  } 
+;; config: multisig owner, expected master, vault Jetton wallet (set once), pause
+(slice,slice,slice,int,cell,cell) config(cell c)  { 
+ slice s  =  begin_parse(c); slice admin  =  s~addr(); slice master  =  s~addr(); slice wallet  =  s~addr(); int paused  =  s~ld(1);
+ cell rc  =  s~lr(); cell ac  =  s~lr(); return (admin,master,wallet,paused,rc,ac);
+ } 
+;; Verification / renewal fee in nanoTON. Legacy - shaped config has the 0.1 TON default.
+int verification_fee(cell cfg) {
+ slice s  =  begin_parse(cfg); slice a  =  s~addr(); slice m  =  s~addr(); slice w  =  s~addr(); int paused  =  s~ld(1);
+ if (bits(s) == 0) { return 100000000; }
+ throw_unless (114,bits(s) == 64);
+ return s~ld(64);
+}
+global int next_ordinal;
+int read_next_ordinal() {
+ slice s = begin_parse(get_data());
+ s~ld(120); s~ld(120); s~ld(120); s~ld(64); s~lr(); s~ld_dict(); s~ld_dict(); s~ld_dict(); s~ld(32); s~ld(32); s~ld(256);
+ if (bits(s) == 0) { return 0; } return s~ld(32);
+}
+int get_next_round_number() method_id { return read_next_ordinal(); }
+;; root: funded reserve, fee pool, number of outstanding admission grants, serial, dictionaries
+(int,int,int,int,cell,cell,cell,cell,int,int,int) state()  { 
+ slice s  =  begin_parse(get_data()); int reserve  =  s~ld(120); int fees  =  s~ld(120); int locked  =  s~ld(120); int serial  =  s~ld(64);
+ cell cfg  =  s~lr(); cell profiles  =  s~ld_dict(); cell rounds  =  s~ld_dict(); cell pending  =  s~ld_dict();
+ int authorized  =  s~ld(32); int finalized  =  s~ld(32); int head  =  s~ld(256);
+ return (reserve,fees,locked,serial,cfg,profiles,rounds,pending,authorized,finalized,head);
+ } 
+() save(int reserve,int fees,int locked,int serial,cell cfg,cell profiles,cell rounds,cell pending,int authorized,int finalized,int head) impure  { 
+ set_data(begin_cell().st(reserve,120).st(fees,120).st(locked,120).st(serial,64).sr(cfg).sd(profiles).sd(rounds).sd(pending).st(authorized,32).st(finalized,32).st(head,256).st(next_ordinal,32).end_cell());
+ } 
+;; profile: luck, streak, cumulative strikes, eligible round, banned, expiry, stake, earnings,
+;; latest settled round, settled flag, latest event, active round (zero means none), grant / payment query
+(int,int,int,int,int,int,int,int,int,int,int,int,int) profile(cell ps,int k)  { 
+ (cell c,int found)  =  lookup(ps,256,k);
+ if (found == 0) { return (0,0,0,0,0,0,0,0,0,0,0,0,0); } 
+ slice s  =  begin_parse(c);
+ int l  =  s~ld(16); int streak  =  s~ld(8); int sil  =  s~ld(32); int elig  =  s~ld(32); int ban  =  s~ld(1); int exp  =  s~ld(32);
+ int stake  =  s~ld(120); int earned  =  s~ld(120); int last  =  s~ld(32); int has  =  s~ld(1); int event  =  s~ld(8); int active  =  s~ld(32); int q  =  s~ld(64);
+ return (l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,q);
+ } 
+(int,int) withdrawal_day(cell ps,int owner) {
+ (cell c,int found) = lookup(ps,256,owner);
+ if (found == 0) { return (0,0); }
+ slice p = begin_parse(c);
+ p~ld(16); p~ld(8); p~ld(32); p~ld(32); p~ld(1); p~ld(32); p~ld(120); p~ld(120);
+ p~ld(32); p~ld(1); p~ld(8); p~ld(32); p~ld(64);
+ if (bits(p) == 0) { return (0,0); }
+ int day = p~ld(32); int used = p~ld(120);
+ return (day,used);
+}
+cell quota_cell(cell c,int day,int used) {
+ return begin_cell().ss(begin_parse(c)).st(day,32).st(used,120).end_cell();
+}
+cell keep_quota(cell ps,int owner,cell c) {
+ (int day,int used) = withdrawal_day(ps,owner);
+ return quota_cell(c,day,used);
+}
+cell release_quota(cell ps,int owner,int day,int amount) {
+ (int stored,int used) = withdrawal_day(ps,owner);
+ if (stored != day) { return ps; }
+ throw_unless(119,used >= amount);
+ (cell c,int found) = lookup(ps,256,owner);
+ slice p = begin_parse(c);
+ slice base = p~ld_bits(bits(p) - 152);
+ return put(ps,256,owner,quota_cell(begin_cell().ss(base).end_cell(),stored,used - amount));
+}
+(int,int,int) get_withdrawal_limit(slice who) method_id {
+ (int wc,int owner) = parse_addr(who); throw_unless(110,wc == 0);
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int a,int b,int h) = state();
+ (int day,int used) = withdrawal_day(ps,owner);
+ int today = now() / 86400;
+ return (today, day == today ? used : 0,5000 * token_unit());
+}
+cell pcell(int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int q) { 
+ return begin_cell().st(l,16).st(streak,8).st(sil,32).st(elig,32).st(ban,1).st(exp,32).st(stake,120).st(earned,120).st(last,32).st(has,1).st(event,8).st(active,32).st(q,64).end_cell();
+ } 
+(int,int,int,int,int) round_info(cell rs,int round)  { 
+ (cell c,int found)  =  lookup(rs,32,round); throw_unless (111,found);
+ slice s  =  begin_parse(c); int k  =  s~ld(256); int start  =  s~ld(32); int end  =  s~ld(32); int count  =  s~ld(16); int settled  =  s~ld(16);
+ return (k,start,end,count,settled);
+ } 
+cell rcell(int k,int start,int end,int count,int settled,cell outcomes) { return begin_cell().st(k,256).st(start,32).st(end,32).st(count,16).st(settled,16).st(0,2).st(0,64).st(0,32).sd(null()).sd(outcomes).end_cell(); } 
+(int,int,int,cell) season_info(cell rs,int round) {
+ (cell c,int found)  =  lookup(rs,32,round); throw_unless (111,found);
+ slice s  =  begin_parse(c); s~ld(256); s~ld(32); s~ld(32); s~ld(16); s~ld(16);
+ int phase  =  s~ld(2); int sum  =  s~ld(64); int population  =  s~ld(32); cell todo  =  s~ld_dict();
+ return (phase,sum,population,todo);
+}
+cell season_record(int k,int start,int end,int count,int settled,int phase,int sum,int population,cell todo,cell outcomes) {
+ return begin_cell().st(k,256).st(start,32).st(end,32).st(count,16).st(settled,16).st(phase,2).st(sum,64).st(population,32).sd(todo).sd(outcomes).end_cell();
+}
+;; Initial admission remains locked until the actual registry acknowledges the grant.
+;; Extra trailing uint64 is present ONLY on the first pending record.
+int launch_pending(cell rs,int round) {
+ (cell c,int found)  =  lookup(rs,32,round); throw_unless (111,found);
+ slice s  =  begin_parse(c); s~ld(256); s~ld(32); s~ld(32); s~ld(16); s~ld(16); s~ld(2); s~ld(64); s~ld(32); s~ld_dict(); s~ld_dict();
+ if (bits(s) == 0) { return 0; }
+ return s~ld(64);
+}
+cell launch_record(int k,int start,int end,int q) {
+ return begin_cell().ss(begin_parse(rcell(k,start,end,1,0,null()))).st(q,64).end_cell();
+}
+int get_launch_pending(int round) method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ return launch_pending(rs,round);
+}
+cell outcomes_of(cell rs,int round) {
+ (cell c,int found)  =  lookup(rs,32,round); throw_unless (111,found);
+ slice s  =  begin_parse(c); s~ld(256); s~ld(32); s~ld(32); s~ld(16); s~ld(16); s~ld(2); s~ld(64); s~ld(32); s~ld_dict(); return s~ld_dict();
+}
+cell get_round_outcomes(int round) method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ return outcomes_of(rs,round);
+}
+;; pending type 1 grant: owner, round, GLC fee, TON fee. type 2 reward payout, 3 stake return, 4 fee sweep
+cell intent(int kind,int owner,int round,int amount,int ton) { return begin_cell().st(kind,8).st(owner,256).st(round,32).st(amount,120).st(ton,64).end_cell(); } 
+(int,int,int,int,int) read_intent(cell c) { slice s  =  begin_parse(c); int k  =  s~ld(8); int o  =  s~ld(256); int r  =  s~ld(32); int a  =  s~ld(120); int t  =  s~ld(64); return (k,o,r,a,t); } 
+(int,int,int,int,int,int,int,int,int,int,int,int,int) get_profile(slice owner) method_id  { 
+ (int wc,int k)  =  parse_addr(owner); throw_unless (110,wc == 0);
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state(); return profile(ps,k);
+ } 
+(int,int,int,int) get_funds() method_id  {  (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state(); return (re,f,lo,q);  } 
+int get_verification_fee() method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ return verification_fee(cfg);
+}
+(int,int,int,int,int) get_round_fees(int r) method_id  { 
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state(); (int k,int start,int end,int count,int settled)  =  round_info(rs,r);
+ int tier  =  count / 100; return (count,verification_fee(cfg),50000000 + tier * 5000000,10000000 + tier * 1000000,(10 + tier) * token_unit());
+ } 
+(int,int,int,int,int) get_intent(int q) method_id { 
+ (int re,int f,int lo,int cur,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state(); (cell p,int found)  =  lookup(pn,64,q); throw_unless (112,found); return read_intent(p);
+ } 
+cell get_pending() method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state(); return pn;
+}
+cell expected_round_init(int round,int start,int end,int head,cell rc,cell ac,int pub) {
+ cell work  =  begin_cell().st(120,32).st(0,16).st(0,16).st(0,16).st(0,8).st(head,256).ss(my_address()).sd(null()).sd(null()).sd(null()).sd(null()).st(0,32).st(head,256).end_cell();
+ if (pub != 0) {
+   cell pool = begin_cell().st(pub,256).st(0,32).st(0,2).st(0,64).st(0,64).st(0,64).st(0,64).sd(null()).end_cell();
+   ac = begin_cell().st(0x474c5036,32).sr(ac).sr(pool).end_cell();
+ }
+ cell data  =  begin_cell().st(round,32).st(start,32).st(end,32).st(0,16).st(0,16).st(0,8).st(0,32).st(0,256).sd(null()).sd(null()).sr(ac).sr(work).end_cell();
+ cell init  =  begin_cell().st(0,2).st(1,1).sr(rc).st(1,1).sr(data).st(0,1).end_cell();
+ return init;
+}
+int expected_round_hash(int round,int start,int end,int head,cell rc,cell ac,int pub) {
+ return cell_hash(expected_round_init(round,start,end,head,rc,ac,pub));
+}
+int get_expected_round(int round) method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ (slice admin,slice master,slice wallet,int paused,cell rc,cell ac)  =  config(cfg);
+ int start  =  round * 1200;
+ return expected_round_hash(round,start,start + 900,head,rc,ac,pool_pub(cfg));
+}
+(int,int,int) get_chain() method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ return (authorized,finalized,head);
+}
+(int,int,int,int,int) get_round_record(int round) method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ return round_info(rs,round);
+}
+(int,int,int) get_season(int round) method_id {
+ (int re,int f,int lo,int q,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ (int phase,int sum,int population,cell todo)  =  season_info(rs,round); return (phase,sum,population);
+}
+() payout(slice wallet,int q,int amount,slice owner) impure  { 
+ ;; response destination  =  self; nonzero forward TON enables recipient notification.
+ cell b  =  begin_cell().st(0x0f8a7ea5,32).st(q,64).sc(amount).ss(owner).ss(my_address()).st(0,1).sc(1).st(0,1).end_cell();
+ send(wallet,180000000,b,-1);
+ } 
+(cell,int,int) apply_event(cell ps,int reserve,int locked,int round,int owner,int event) {
+ (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int prev,int active,int pq)  =  profile(ps,owner);
+ throw_unless (118,(active == round) & (pq == 0) & ((has == 0) | (round > last)) & (event >= 1) & (event <= 5));
+ locked -= 10 * token_unit();
+ if (event == 1) {
+   earned += 10 * token_unit(); if (has & (prev == 1) & (round == last + 1)) { streak += 1; } else { streak  =  1; }
+   if (streak == 5) { l  =  0; streak  =  0; } else { l /= 2; }
+ } else {
+   reserve += 10 * token_unit(); streak  =  0;
+   if (event == 2) { l  =  min(3000,l + 10); } elseif (event == 3) { sil += 1; elig  =  max(elig,round + 129); if (sil >= 5) { ban  =  1; } } elseif (event == 4) { l  =  max(0,l - 5); }
+ }
+ ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,round,1,event,0,0)));
+ return (ps,reserve,locked);
+}
+() recv_internal(int value,cell msg,slice body) impure  {
+ next_ordinal = read_next_ordinal(); 
+ if (bits(body) == 0) { return (); } 
+ slice h  =  begin_parse(msg); int flags  =  h~ld(4); slice sender  =  h~addr(); (int wc,int key)  =  parse_addr(sender); throw_unless (110,wc == 0);
+ (int reserve,int fees,int locked,int serial,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head)  =  state();
+ (slice admin,slice master,slice wallet,int paused,cell rc,cell ac)  =  config(cfg);
+ int op  =  body~ld(32);
+ int is_admin  =  eq(sender,admin);
+ int is_keeper  =  (pool_pub(cfg) == 0) & (key == keeper_key());
+ if (flags  &  1) { 
+   ;; Direct bounce only. Downstream Jetton - wallet bounces are not proof that funds returned.
+   if ((op != 0xffffffff) | (bits(body) < 96)) { return (); } 
+   int oldop  =  body~ld(32); int q  =  body~ld(64);
+   (cell c,int exists)  =  lookup(pn,64,q); if (exists == 0) { return (); } 
+   (int kind,int owner,int round,int amount,int ton)  =  read_intent(c);
+   if (kind == 1) { 
+     (int rk,int start,int end,int count,int settled)  =  round_info(rs,round);
+     if ((oldop != 21) | (key != rk)) { return (); } 
+     (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,owner);
+     throw_unless (112,(pq == q) & (active == round));
+     ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake + amount,earned,last,has,event,0,0)));
+     locked -= 10 * token_unit(); reserve += 10 * token_unit();
+     if (launch_pending(rs,round) == q) {
+       throw_unless (112,(round == authorized) & (count == 1) & (settled == 0));
+       (rs,int erased)  =  del(rs,32,round);
+       authorized  =  finalized;
+     } else {
+       rs  =  put(rs,32,round,rcell(rk,start,end,count - 1,settled,outcomes_of(rs,round)));
+     }
+     send(std(owner),ton + (pool_pub(cfg) == 0 ? 0 : max(0,value - 50000000)),empty(),0);
+    } else { 
+     if ((oldop != 0x0f8a7ea5) | (eq(sender,wallet) == 0)) { return (); } 
+     if (kind == 4) { fees += amount; } else { 
+       (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,owner);
+       throw_unless (112,pq == q);
+       if (kind == 2) { earned += amount; ps = release_quota(ps,owner,round,amount); } else { stake += amount; } 
+       ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,0)));
+      } 
+    } 
+   (pn,int removed)  =  del(pn,64,q); save(reserve,fees,locked,serial,cfg,ps,rs,pn,authorized,finalized,head); return ();
+  } 
+ if (op == 1) { 
+   ;; One - time vault wallet binding: verified off - chain by multisig before funding.
+   throw_unless (113,is_admin  &  (bits(wallet) == 2));
+   slice w  =  body~addr(); (int ww,int x)  =  parse_addr(w); throw_unless (110,ww == 0);
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0));
+   cfg  =  keep_pool(cfg,begin_cell().ss(admin).ss(master).ss(w).st(paused,1).st(verification_fee(cfg),64).sr(rc).sr(ac).end_cell());
+  } elseif (op == 3) {
+   ;; Old permissionless empty - round authorization is deliberately disabled.
+   throw (120);
+ } elseif (op == 4) { 
+   throw_unless (113,is_admin); int p  =  body~ld(1);
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0)); cfg  =  keep_pool(cfg,begin_cell().ss(admin).ss(master).ss(wallet).st(p,1).st(verification_fee(cfg),64).sr(rc).sr(ac).end_cell());
+  } elseif (op == 21) {
+   ;; Admin - only, compare - and - set to reject outdated signed settings.
+   throw_unless (113,is_admin);
+   int previous  =  body~ld(64); int next  =  body~ld(64);
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0));
+   throw_unless (117,(previous == verification_fee(cfg)) & (next <= 100000000000) & (value >= 40000000));
+   cfg  =  keep_pool(cfg,begin_cell().ss(admin).ss(master).ss(wallet).st(paused,1).st(next,64).sr(rc).sr(ac).end_cell());
+  } elseif (op == 0x7362d09c) { 
+   ;; authentic Jetton notification. Deposits are stake, or treasury reserve if multisig + tag.
+   throw_unless (113,eq(sender,wallet)); int q  =  body~ld(64); int amount  =  body~coins(); slice owner  =  body~addr();
+   (int owc,int o)  =  parse_addr(owner); throw_unless (110,owc == 0);
+   int tag  =  0; if (bits(body)) { int ref  =  body~ld(1); if (ref) { body  =  begin_parse(body~lr()); } if (bits(body) >= 32) { tag  =  body~ld(32); }  } 
+   throw_unless (114,(amount > 0) & (amount < (1 << 120)));
+   if (eq(owner,admin) & (tag == 0x474c4352)) { reserve += amount; } else { 
+     (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,o);
+     ps  =  put(ps,256,o,keep_quota(ps,o,pcell(l,streak,sil,elig,ban,exp,stake + amount,earned,last,has,event,active,pq)));
+    } 
+  } elseif (op == 5) { 
+   ;; Paid registration / renewal / reverification. Explicit round - specific fee cap.
+   throw_unless (116,paused == 0);
+   int round  =  body~ld(32); int max_fee  =  body~ld(64);
+   int fee  =  verification_fee(cfg);
+   throw_unless (117,(bits(body) == 0) & (refs(body) == 0) & (round == 0) & (fee == max_fee) & (value >= fee + 40000000));
+   (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,key);
+   throw_unless (118,(active == 0) & (pq == 0) & ((exp <= now()) | (ban == 1)));
+   ;; Funded 20 GLC grant for first or expired verification only.
+   ;; Early re - verification after a ban must not permit farming.
+   if (exp <= now()) {
+     throw_unless (119,reserve >= 20 * token_unit());
+     reserve -= 20 * token_unit();
+     stake += 20 * token_unit();
+   }
+   if (ban == 1) { sil  =  0; ban  =  0; }  ;; exclusion is not shortened
+   exp  =  now() + 30 * 86400;
+   ps  =  put(ps,256,key,keep_quota(ps,key,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,pq)));
+   if (fee > 0) { send(admin,fee,empty(),0); }
+  } elseif ((op == 6) | (op == 24)) { 
+   ;; Admission -> authentic ledger - signed message fixes Luck and public key before seed.
+   throw_unless (116,paused == 0);
+   int round  =  body~ld(32); int pk  =  body~ld(256); int max_ton  =  body~ld(64); int max_glc  =  body~ld(120);
+   int rk  =  0; int start  =  round * 1200; int end  =  start + 900; int count  =  0; int settled  =  0;
+   cell init  =  null();
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0) & (round > 0) & (end <= 0xffffffff));
+   if (op == 24) {
+     (cell old,int exists)  =  lookup(rs,32,round);
+     throw_unless (115,(exists == 0) & (authorized == finalized) & (round > authorized));
+     init  =  expected_round_init(round,start,end,head,rc,ac,pool_pub(cfg));
+     rk  =  cell_hash(init);
+   } else {
+     throw_unless (115,(round == authorized) & (round > finalized));
+     (rk,start,end,count,settled)  =  round_info(rs,round);
+     throw_unless (115,launch_pending(rs,round) == 0);
+   }
+   int contribution = pool_pub(cfg) == 0 ? 0 : 2500000000;
+   int tier  =  count / 100; int fee  =  50000000 + tier * 5000000; int gf  =  10000000 + tier * 1000000;
+   throw_unless (117,(now() >= start) & (now() < end - 600) & (count < 1000) & (pk != 0) & (fee <= max_ton) & (gf <= max_glc) & (value >= fee + contribution + (op == 24 ? 400000000 : 200000000)));
+   (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,key);
+   throw_unless (118,(ban == 0) & (exp > now()) & (round >= elig) & (active == 0) & (pq == 0) & ((has == 0) | (round > last)) & (stake >= ((10 + tier) * token_unit() + gf)));
+   throw_unless (119,reserve >= 10 * token_unit()); reserve -= 10 * token_unit(); locked += 10 * token_unit();
+   serial += 1; pn  =  put(pn,64,serial,intent(1,key,round,gf,fee));
+   ps  =  put(ps,256,key,keep_quota(ps,key,pcell(l,streak,sil,elig,ban,exp,stake - gf,earned,last,has,event,round,serial)));
+   cell grant  =  begin_cell().st(21,32).st(serial,64).st(round,32).st(key,256).st(pk,256).st(l,16).sr(begin_cell().st(stake - gf,120).st(gf,120).st((10 + tier) * token_unit(),120).st(op == 24 ? next_ordinal : next_ordinal - 1,32).end_cell()).end_cell();
+   if (op == 24) {
+     authorized  =  round;
+     rs  =  put(rs,32,round,launch_record(rk,start,end,serial));
+     send_init(std(rk),300000000 + contribution,init,grant);
+   } else {
+     rs  =  put(rs,32,round,rcell(rk,start,end,count + 1,settled,null()));
+     send(std(rk),150000000 + contribution,grant,-1);
+   }
+  } elseif (op == 7) { 
+   ;; Authenticated grant ack; idempotent retry from the specific registry.
+   int q  =  body~ld(64); (cell c,int found)  =  lookup(pn,64,q);
+   if (found == 0) { return (); } 
+   (int kind,int owner,int round,int amount,int ton)  =  read_intent(c);
+   (int rk,int start,int end,int count,int settled)  =  round_info(rs,round);
+   throw_unless (113,(kind == 1) & (key == rk));
+   (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,owner);
+   throw_unless (112,(pq == q) & (active == round));
+   if (launch_pending(rs,round) != 0) {
+     throw_unless (112,launch_pending(rs,round) == q);
+     next_ordinal += 1;
+     rs  =  put(rs,32,round,rcell(rk,start,end,count,settled,null()));
+   }
+   fees += amount; ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,0)));
+   (pn,int removed)  =  del(pn,64,q); send(admin,ton,empty(),0);
+  } elseif ((op == 2) | (op == 20)) {
+   int round  =  body~ld(32);
+   (int rk,int start,int end,int count,int settled)  =  round_info(rs,round); throw_unless (113,key == rk);
+   throw_unless (118,now() >= end);
+   cell jobs  =  null();
+   if (op == 2) {
+     int owner  =  body~ld(256); int event  =  body~ld(8); jobs  =  put(jobs,256,owner,begin_cell().st(event,8).end_cell());
+   } else { jobs  =  body~ld_dict(); }
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0));
+   cell outcomes  =  outcomes_of(rs,round); int done  =  0;
+   repeat (24) {
+     if (is_null(jobs) == 0) {
+       (jobs,int owner,slice item,int found)  =  pop_int(jobs,256); throw_unless (112,found);
+       slice j  =  begin_parse(item~lr()); int event  =  j~ld(8);
+       (cell old,int exists)  =  lookup(outcomes,256,owner);
+       if (exists) { slice c  =  begin_parse(old); throw_unless (112,event == c~ld(8)); }
+       else {
+         throw_unless (118,(round == authorized) & (round > finalized));
+         (ps,reserve,locked)  =  apply_event(ps,reserve,locked,round,owner,event);
+         outcomes  =  put(outcomes,256,owner,begin_cell().st(event,8).end_cell()); done += 1;
+       }
+     }
+   }
+   throw_unless (114,is_null(jobs)); if (done == 0) { return (); }
+   rs  =  put(rs,32,round,rcell(rk,start,end,count,settled + done,outcomes));
+  } elseif ((op == 8) | (op == 9) | (op == 10)) { 
+   ;; Reward payout / stake return / sweep protocol fees to multisig. No automatic retry.
+   throw_unless (116,paused == 0); throw_unless (117,value >= (pool_pub(cfg) == 0 ? 250000000 : 350000000));
+   int amount  =  body~ld(120); throw_unless (114,(amount > 0) & (bits(body) == 0) & (refs(body) == 0) & (bits(wallet) == 267));
+   serial += 1; int kind  =  op - 6; int request_day = 0;
+   if (op == 10) { throw_unless (113,is_admin); throw_unless (119,fees >= amount); fees -= amount; } 
+   else { 
+     (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,key);
+     throw_unless (118,(active == 0) & (pq == 0));
+     if (op == 8) {
+       throw_unless (119,(amount >= 10 * token_unit()) & (earned >= amount));
+       request_day = now() / 86400;
+       (int day,int used) = withdrawal_day(ps,key);
+       if (day != request_day) { used = 0; }
+       throw_unless (119,used + amount <= 5000 * token_unit());
+       earned -= amount;
+       ps = put(ps,256,key,quota_cell(pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,serial),request_day,used + amount));
+     } 
+     else { throw_unless (119,stake >= amount); stake -= amount; } 
+     ps  =  put(ps,256,key,keep_quota(ps,key,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,serial)));
+    } 
+   pn  =  put(pn,64,serial,intent(kind,key,request_day,amount,0)); payout(wallet,serial,amount,sender);
+  } elseif ((op == 11) | (op == 17)) { 
+   ;; Success - only attestation by multisig or dedicated Testnet keeper after verified delivery.
+   ;; The keeper is a trusted receipt attester, not a cryptographic proof oracle.
+   ;; Failure resolution requires paused vault and externally reconciled return of tokens; never timeout retry.
+   throw_unless (113,((op == 11) & (is_admin | is_keeper)) | ((op == 17) & is_admin & (paused == 1))); int q  =  body~ld(64); int trace  =  body~ld(256);
+   throw_unless (114,(trace != 0) & (bits(body) == 0) & (refs(body) == 0));
+   (cell c,int found)  =  lookup(pn,64,q); throw_unless (112,found);
+   (int kind,int owner,int round,int amount,int ton)  =  read_intent(c); throw_unless (112,(kind >= 2) & (kind <= 4));
+   if ((kind == 4) & (op == 17)) { fees += amount; }
+   if (kind != 4) { 
+     (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,owner);
+     throw_unless (112,pq == q);
+     if (op == 11) { if (kind == 2) {
+       if (authorized > finalized) { (int season,int sum,int population,cell todo)  =  season_info(rs,authorized); throw_unless (118,(season == 0) | (season == 3)); }
+       (int paid_day,int paid_total) = withdrawal_day(ps,owner);
+       if ((paid_day == round) & (paid_total == 5000 * token_unit())) { l /= 2; }
+     } } else { if (kind == 2) { earned += amount; ps = release_quota(ps,owner,round,amount); } else { stake += amount; } } 
+     ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,0)));
+    } 
+   (pn,int removed)  =  del(pn,64,q);
+  } elseif (op == 12) {
+   ;; Canonical chain head only advances after every registered member settled.
+   int round  =  body~ld(32); int parent  =  body~ld(256); int next_head  =  body~ld(256);
+   (int rk,int start,int end,int count,int settled)  =  round_info(rs,round);
+   throw_unless (113,key == rk);
+   if (round <= finalized) {
+     if (pool_pub(cfg) != 0) { send(std(rk),50000000,begin_cell().st(27,32).st(round,32).end_cell(),-1); }
+     else { throw_unless (112,(round == finalized) & (next_head == head)); }
+     return ();
+   }
+   throw_unless (118,(round == authorized) & (round > finalized) & (count == settled) & (now() >= end) & (parent == head));
+   if ((round % 100) == 0) {
+     (int phase,int sum,int population,cell todo)  =  season_info(rs,round);
+     if (phase == 0) {
+       rs  =  put(rs,32,round,season_record(rk,start,end,count,settled,is_null(ps) ? 3 : 1,0,0,ps,outcomes_of(rs,round)));
+       save(reserve,fees,locked,serial,cfg,ps,rs,pn,authorized,finalized,head); return ();
+     }
+     throw_unless (118,phase == 3);
+   }
+   finalized  =  round; head  =  next_head;
+   if (pool_pub(cfg) != 0) { send(std(rk),50000000,begin_cell().st(27,32).st(round,32).end_cell(),-1); }
+ } elseif (op == 25) {
+   ;; Admin recovery: preserve the initial key in StateInit and change only active signing key.
+   throw_unless (113,is_admin & (pool_pub(cfg) != 0));
+   int next = body~ld(256);
+   throw_unless (114,(next != 0) & (bits(body) == 0) & (refs(body) == 0));
+   slice old = begin_parse(cfg); old~lr(); old~lr(); slice k = begin_parse(old~lr()); int genesis = k~ld(256);
+   cfg = begin_cell().ss(admin).ss(master).ss(wallet).st(paused,1).st(verification_fee(cfg),64).sr(rc).sr(ac).sr(begin_cell().st(genesis,256).st(next,256).end_cell()).end_cell();
+ } elseif (op == 26) {
+   ;; Admin can rotate a known canonical registry to the current Vault operator only.
+   throw_unless (113,is_admin & (pool_pub(cfg) != 0) & (value >= 200000000));
+   int round = body~ld(32);
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0));
+   (int rk,int start,int end,int count,int settled) = round_info(rs,round);
+   send(std(rk),150000000,begin_cell().st(31,32).st(pool_pub(cfg),256).end_cell(),-1);
+ } elseif (op == 19) {
+   throw_unless (113,is_admin | is_keeper);
+   int round  =  body~ld(32); int idx  =  body~ld(16); int bag  =  body~ld(256);
+   throw_unless (113,is_admin | (round <= finalized));
+   throw_unless (114,(bits(body) == 0) & (refs(body) == 0) & (bag != 0) & (value >= 120000000));
+   (int rk,int start,int end,int count,int settled)  =  round_info(rs,round);
+   send(std(rk),80000000,begin_cell().st(19,32).st(idx,16).st(bag,256).end_cell(),-1);
+ } elseif (op == 18) {
+   ;; Seasonal bonus on every 100th scheduled round. Population  =  currently verified, unbanned accounts,
+   ;; including nonparticipants. Freeze luck changing operations during two bounded passes.
+   int round  =  body~ld(32); throw_unless (118,(round == authorized) & (round > finalized) & ((round % 100) == 0));
+   (int rk,int start,int end,int count,int settled)  =  round_info(rs,round);
+   (int phase,int sum,int population,cell todo)  =  season_info(rs,round);
+   throw_unless (118,(phase == 1) | (phase == 2));
+   if (pool_pub(cfg) != 0) { throw_unless (117,value >= 100000000); }
+   repeat (24) {
+     if (is_null(todo) == 0) {
+       (todo,int owner,slice item,int found)  =  pop_int(todo,256); throw_unless (112,found);
+       (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq)  =  profile(ps,owner);
+       if ((exp > end) & (ban == 0)) {
+         if (phase == 1) { sum += l; population += 1; }
+         else {
+           if (l * population < sum) {
+             l  =  min(3000,l + 20);
+             ps  =  put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,pq)));
+           }
+         }
+       }
+     }
+   }
+   if (is_null(todo)) {
+     if (phase == 1) { phase  =  2; todo  =  ps; if (is_null(todo)) { phase  =  3; } }
+     else { phase  =  3; }
+   }
+   rs  =  put(rs,32,round,season_record(rk,start,end,count,settled,phase,sum,population,todo,outcomes_of(rs,round)));
+   if ((pool_pub(cfg) != 0) & (key == rk)) {
+     ;; Return unused incoming seasonal gas only; never sweep Vault funds.
+     send_raw(begin_cell().st(16,6).ss(sender).sc(0).st(0,107).end_cell(),64);
+   }
+
+ } elseif (op == 0xd53276db) { return (); }  ;; no unauthenticated confirmation
+ else { throw (114); } 
+ save(reserve,fees,locked,serial,cfg,ps,rs,pn,authorized,finalized,head);
+ } 
+
+;; Success-only operator attestation, funded by the attached payout execution allowance.
+() recv_external(slice body) impure {
+ next_ordinal = read_next_ordinal();
+ slice sig = body~ld_bits(512); cell payload = body~lr();
+ throw_unless (114,(bits(body) == 0) & (refs(body) == 0));
+ (int reserve,int fees,int locked,int serial,cell cfg,cell ps,cell rs,cell pn,int authorized,int finalized,int head) = state();
+ int pub = pool_pub(cfg);
+ slice p = begin_parse(payload); int domain = p~ld(256); int q = p~ld(64); int expiry = p~ld(32); int trace = p~ld(256);
+ (int wc,int me) = parse_addr(my_address());
+ throw_unless (113,(pub != 0) & (domain == me) & (expiry >= now()) & (expiry <= now() + 120) & (trace != 0) & (bits(p) == 0) & (refs(p) == 0));
+ throw_unless (113,check_sig(cell_hash(payload),sig,pub));
+ (cell c,int found) = lookup(pn,64,q); throw_unless (112,found);
+ accept_message();
+ (int kind,int owner,int round,int amount,int ton) = read_intent(c); throw_unless (112,(kind >= 2) & (kind <= 4));
+ if (kind != 4) {
+  (int l,int streak,int sil,int elig,int ban,int exp,int stake,int earned,int last,int has,int event,int active,int pq) = profile(ps,owner);
+  throw_unless (112,pq == q);
+  if (kind == 2) {
+   if (authorized > finalized) { (int season,int sum,int population,cell todo) = season_info(rs,authorized); throw_unless (118,(season == 0) | (season == 3)); }
+   (int paid_day,int paid_total) = withdrawal_day(ps,owner);
+       if ((paid_day == round) & (paid_total == 5000 * token_unit())) { l /= 2; }
+  }
+  ps = put(ps,256,owner,keep_quota(ps,owner,pcell(l,streak,sil,elig,ban,exp,stake,earned,last,has,event,active,0)));
+ }
+ (pn,int removed) = del(pn,64,q);
+ save(reserve,fees,locked,serial,cfg,ps,rs,pn,authorized,finalized,head);
+}

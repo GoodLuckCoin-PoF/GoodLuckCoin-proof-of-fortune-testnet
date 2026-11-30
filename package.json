@@ -1,0 +1,48 @@
+{
+  "name": "glc-mvp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.21.0 <25"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "start": "node --env-file-if-exists=.env server/index.mjs",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "bot:configure": "node --env-file=.env scripts/configure-bot.mjs",
+    "build:vrf": "node scripts/build-vrf.mjs",
+    "test:onchain": "node --test --test-concurrency=1 onchain-tests/*.test.mjs",
+    "start:stage1": "node --env-file-if-exists=.env.stage1 server/stage1.mjs",
+    "build:stage1": "node scripts/build-stage1.mjs",
+    "bot:configure:stage1": "node --env-file=.env.stage1 scripts/configure-stage1-bot.mjs",
+    "test:stage1:browser": "node onchain-tests/browser.mjs",
+    "build:stage2": "node scripts/build-stage2.mjs && tsc --noEmit && VITE_GLC_STAGE2=true vite build --outDir dist-stage2 --mode stage2",
+    "start:stage2": "node --env-file-if-exists=.env.stage2 server/stage2.mjs",
+    "keeper:stage2": "node --env-file-if-exists=.env.stage2 scripts/run-stage2-keeper.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@ton/core": "0.63.1",
+    "@tonconnect/ui-react": "5.0.3",
+    "buffer": "6.0.3",
+    "lucide-react": "1.73.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@ton-community/func-js": "0.11.0",
+    "@ton/crypto": "3.3.0",
+    "@ton/sandbox": "0.45.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "playwright": "1.65.1",
+    "prettier": "3.10.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
+  }
+}

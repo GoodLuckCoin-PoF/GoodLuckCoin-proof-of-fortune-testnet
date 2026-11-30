@@ -1,0 +1,11 @@
+.stage1-shell .stage1-banner{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border:1px solid #1a4d75;border-radius:12px;background:#102031;color:#8dcaff;margin-bottom:20px;font-size:13px}
+.stage1-banner svg{flex-shrink:0;margin-top:2px}.stage1-banner small{display:block;margin-top:4px;line-height:1.5;color:#b4c3d5}
+.stage1-shell .stage1-vrf-anchor{scroll-margin-top:16px;min-width:0}
+.stage1-shell .vrf-stage.embedded{padding:0;margin:0;background:transparent;min-height:0;max-width:none;font-family:inherit}
+.stage1-shell .vrf-stage.embedded .vrf-box{background:var(--surface);border-color:var(--border);border-radius:12px;margin:0 0 16px;padding:20px}
+.stage1-shell .vrf-stage.embedded .vrf-box button:not(.vrf-secondary){background:linear-gradient(110deg,#1678d8,#0864c5)}
+.stage1-shell .vrf-stage.embedded .vrf-box button:disabled{opacity:.55}
+.stage1-shell .navigation button{flex:0 1 96px;min-width:0;min-height:60px;display:flex;flex-direction:column;gap:4px;padding:6px 8px;font-size:11px;background:transparent;color:#a3a3a3;border:1px solid transparent;position:relative}
+.stage1-shell .navigation button[aria-current=page]{color:#3399ff;background:linear-gradient(135deg,#10283c,#07121e);border-color:#1a4d75;box-shadow:0 0 20px #3399ff40}
+.stage1-shell .navigation button[aria-current=page]::after{content:'';position:absolute;bottom:-2px;left:25%;width:50%;height:2px;background:#3399ff;box-shadow:0 0 8px #3399ff}
+.stage1-shell [hidden]{display:none!important}

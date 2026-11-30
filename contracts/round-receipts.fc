@@ -1,0 +1,115 @@
+;; Stage2 sandbox: round membership + authentic VRF receipts, no token custody.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice,int) ld(slice s,int n) asm( -> 1 0) "LDUX";
+(slice,slice) load_addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(int,int) parse_addr(slice s) asm "REWRITESTDADDR";
+(slice,cell) load_dict(slice s) asm( -> 1 0) "LDDICT";
+(slice,cell) load_ref(slice s) asm( -> 1 0) "LDREF";
+builder st(builder b,int n,int len) asm(n b len) "STUX";
+builder store_slice(builder b,slice s) asm(b s) "STSLICER";
+builder store_dict(builder b,cell c) asm(c b) "STDICT";
+builder store_ref(builder b,cell c) asm(c b) "STREF";
+int bits(slice s) asm "SBITS";
+int refs(slice s) asm "SREFS";
+int now() asm "NOW";
+slice my_address() asm "MYADDR";
+int cell_hash(cell c) asm "HASHCU";
+tuple latest() asm "PREVMCBLOCKS";
+tuple latest100() asm "PREVMCBLOCKS_100";
+int tlen(tuple t) asm "TLEN";
+(cell,int) lookup(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell put(cell d,int len,int key,cell value) asm(value key d len) "DICTUSETREF";
+
+(int,int,int,int,int,int,int,int,cell,cell,cell) state() {
+ slice s = begin_parse(get_data());
+ int id = s~ld(32); int starts = s~ld(32); int ends = s~ld(32);
+ int count = s~ld(16); int verified_count = s~ld(16); int phase = s~ld(8);
+ int checkpoint = s~ld(32); int root = s~ld(256);
+ cell members = s~load_dict(); cell verified = s~load_dict(); cell code = s~load_ref();
+ return (id,starts,ends,count,verified_count,phase,checkpoint,root,members,verified,code);
+}
+() save(int id,int starts,int ends,int count,int verified_count,int phase,int checkpoint,int root,cell members,cell verified,cell code) impure {
+ set_data(begin_cell().st(id,32).st(starts,32).st(ends,32).st(count,16).st(verified_count,16).st(phase,8).st(checkpoint,32).st(root,256).store_dict(members).store_dict(verified).store_ref(code).end_cell());
+}
+(int,int,int,int,int,int,int,int,cell,cell,cell) get_round() method_id { return state(); }
+int attempt_hash(slice owner,int id,int pk,int seq,cell code) {
+ cell empty = begin_cell().end_cell();
+ cell config = begin_cell().store_slice(my_address()).end_cell();
+ cell data = begin_cell().store_slice(owner).st(id,32).st(0,8).st(seq,32).st(pk,256).st(0,256).store_ref(empty).store_ref(empty).store_ref(config).end_cell();
+ cell init = begin_cell().st(0,2).st(1,1).store_ref(code).st(1,1).store_ref(data).st(0,1).end_cell();
+ return cell_hash(init);
+}
+(int,int,int,int) get_member(slice owner) method_id {
+ (int wc,int key) = parse_addr(owner); throw_unless(70,wc == 0);
+ (int id,int starts,int ends,int count,int vc,int phase,int checkpoint,int root,cell members,cell verified,cell code) = state();
+ (cell record,int exists) = lookup(members,256,key);
+ if (exists == 0) { return (0,0,0,0); }
+ slice p = begin_parse(record); int pk = p~ld(256); int seq = p~ld(32);
+ (cell item,int accepted) = lookup(verified,256,key);
+ return (pk,seq,attempt_hash(owner,id,pk,seq,code),accepted);
+}
+int get_shuffle_seed() method_id {
+ (int id,int starts,int ends,int count,int vc,int phase,int checkpoint,int root,cell members,cell verified,cell code) = state();
+ throw_unless(75,phase == 2);
+ return cell_hash(begin_cell().st(0x474c4332,32).st(id,32).st(checkpoint,32).st(root,256).st(cell_hash(begin_cell().store_dict(verified).end_cell()),256).end_cell());
+}
+() recv_internal(int value,cell msg,slice body) impure {
+ if (bits(body) == 0) { return (); }
+ slice hdr = begin_parse(msg); int flags = hdr~ld(4); if (flags & 1) { return (); }
+ slice sender = hdr~load_addr(); (int wc,int key) = parse_addr(sender); throw_unless(70,wc == 0);
+ (int id,int starts,int ends,int count,int vc,int phase,int checkpoint,int root,cell members,cell verified,cell code) = state();
+ throw_unless(71,starts < ends);
+ int op = body~ld(32);
+ if (op == 1) {
+   throw_unless(72,(phase == 0) & (now() >= starts) & (now() < ends));
+   throw_unless(73,(bits(body) == 256) & (refs(body) == 0));
+   int pk = body~ld(256); throw_unless(73,pk != 0);
+   (cell old,int exists) = lookup(members,256,key); throw_unless(74,exists == 0); throw_unless(76,count < 1000);
+   tuple top = at(latest(),0); int head = at(top,2); int seq = ((head + 101) / 100) * 100;
+   members = put(members,256,key,begin_cell().st(pk,256).st(seq,32).end_cell());
+   save(id,starts,ends,count + 1,vc,phase,checkpoint,root,members,verified,code);
+   return ();
+ }
+ if (op == 4) {
+   throw_unless(72,(phase == 0) & (now() >= starts) & (now() < ends));
+   slice owner = body~load_addr(); (int owc,int owner_key) = parse_addr(owner); throw_unless(70,owc == 0);
+   int round = body~ld(32); int pk = body~ld(256); int seq = body~ld(32);
+   throw_unless(73,(bits(body) == 0) & (refs(body) == 1)); cell beta = body~load_ref();
+   slice bt = begin_parse(beta); throw_unless(73,(bits(bt) == 512) & (refs(bt) == 0));
+   throw_unless(79,round == id);
+   (cell record,int exists) = lookup(members,256,owner_key); throw_unless(79,exists);
+   slice p = begin_parse(record); int fixed_pk = p~ld(256); int fixed_seq = p~ld(32);
+   throw_unless(79,(pk == fixed_pk) & (seq == fixed_seq));
+   throw_unless(80,key == attempt_hash(owner,id,pk,seq,code));
+   (cell previous,int accepted) = lookup(verified,256,owner_key);
+   if (accepted) { throw_unless(81,cell_hash(previous) == cell_hash(beta)); return (); }
+   verified = put(verified,256,owner_key,beta);
+   save(id,starts,ends,count,vc + 1,phase,checkpoint,root,members,verified,code);
+   return ();
+ }
+ throw_unless(73,(bits(body) == 0) & (refs(body) == 0));
+ if (op == 2) {
+   throw_unless(72,(phase == 0) & (now() >= ends));
+   tuple top = at(latest(),0); int head = at(top,2); checkpoint = ((head + 101) / 100) * 100;
+   save(id,starts,ends,count,vc,1,checkpoint,0,members,verified,code);
+   return ();
+ }
+ if (op == 3) {
+   throw_unless(75,phase == 1);
+   tuple t = latest100(); int i = 0;
+   while (i < tlen(t)) {
+     tuple row = at(t,i);
+     if (at(row,2) == checkpoint) {
+       save(id,starts,ends,count,vc,2,checkpoint,at(row,3),members,verified,code);
+       return ();
+     }
+     i += 1;
+   }
+   throw(77);
+ }
+ throw(78);
+}

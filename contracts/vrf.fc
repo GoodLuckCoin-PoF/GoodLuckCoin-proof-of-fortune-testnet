@@ -1,0 +1,112 @@
+;; RFC9381 TAI verifier prototype. Strict subgroup checks.
+const int Q  =  57896044618658097711785492504343953926634992332820282019728792003956564819949 ; 
+const int L  =  7237005577332262213973186563042994240857116359379907606001950938285454250989 ; 
+const int D  =  37095705934669439343138083508754565189542113879843219016388785533085940283555 ; 
+const int I  =  19681161376707505956807079304988542015446066515923890162744021073123829784752 ; 
+int vr_mm(int a,int vr_b,int q) asm "MULMOD";
+builder vr_b() asm "NEWC";
+builder vr_u(builder x,int v,int n) asm(v x n) "STUX";
+builder vr_sl(builder x,slice s) asm(x s) "STSLICER";
+cell vr_end(builder x) asm "ENDC";
+slice vr_ps(cell c) asm "CTOS";
+int vr_bits(slice s) asm "SBITS";
+(slice,int) vr_ld(slice s,int n) asm(s n -> 1 0) "LDUX";
+(int,int) vr_hash2(slice a,slice vr_b) asm "2 INT HASHEXT_SHA512 2 UNTUPLE";
+(int,int) vr_hash1(slice a) asm "1 INT HASHEXT_SHA512 2 UNTUPLE";
+int vr_m(int a , int vr_b) inline  {  return vr_mm(a , vr_b , Q) ;   } 
+int vr_red(int a) inline  {  return a  %  Q ;   } 
+int vr_pw(int a , int n)  { 
+  int r = 1 ; 
+  while (n > 0)  {  if (n & 1)  { r = vr_m(r , a) ;  }  a = vr_m(a , a) ; n = n >> 1 ;   } 
+  return r ; 
+ } 
+int vr_rev(int x , int n)  { 
+ int y = 0 ;  repeat (n)  { y = (y << 8) | (x & 255) ; x = x >> 8 ;  }  return y ; 
+ } 
+(int , int , int , int) vr_zero() inline  { return (0 , 1 , 1 , 0) ;  } 
+(int , int , int , int) vr_base() inline  { 
+ int x = 15112221349535400772501151409588531511454012693041857206046113283949847762202 ; 
+ int y = 46316835694926478169428394003475163141307993866256225615783033603165251855960 ; 
+ return (x , y , 1 , vr_m(x , y)) ; 
+ } 
+(int , int , int , int) vr_add((int , int , int , int) p , (int , int , int , int) q)  { 
+ (int x1 , int y1 , int z1 , int t1) = p ; 
+ (int x2 , int y2 , int z2 , int t2) = q ; 
+ int a = vr_m(y1 - x1 , y2 - x2) ; 
+ int bb = vr_m(y1 + x1 , y2 + x2) ; 
+ int c = vr_m(vr_m(2 * D , t1) , t2) ; 
+ int dd = vr_red(2 * vr_m(z1 , z2)) ; 
+ int e = bb - a ;  int f = dd - c ;  int g = dd + c ;  int h = bb + a ; 
+ return (vr_m(e , f) , vr_m(g , h) , vr_m(f , g) , vr_m(e , h)) ; 
+ } 
+(int , int , int , int) vr_dbl((int , int , int , int) p)  { 
+ (int x , int y , int z , int t) = p ; 
+ int a = vr_m(x , x) ;  int bb = vr_m(y , y) ;  int c = vr_red(2 * vr_m(z , z)) ;  int d =  - a ; 
+ int e = vr_m(x + y , x + y) - a - bb ; int g = d + bb ; int f = g - c ; int h = d - bb ; 
+ return (vr_m(e , f) , vr_m(g , h) , vr_m(f , g) , vr_m(e , h)) ; 
+ } 
+(int , int , int , int) vr_neg((int , int , int , int) p) inline  { 
+ (int x , int y , int z , int t) = p ; return (- x , y , z , - t) ; 
+ } 
+(int , int , int , int) vr_mul((int , int , int , int) p , int n)  { 
+ var r = vr_zero() ; 
+ while (n > 0)  { if (n & 1)  { r = vr_add(r , p) ;  } p = vr_dbl(p) ; n = n >> 1 ;  } 
+ return r ; 
+ } 
+int vr_iszero((int , int , int , int) p) inline  { 
+ (int x , int y , int z , int t) = p ; return (x == 0) & (y == z) ; 
+ } 
+(int , int , int , int) vr_cofactor((int , int , int , int) p) inline  { return vr_dbl(vr_dbl(vr_dbl(p))) ;  } 
+(int , (int , int , int , int)) vr_decode(int wire)  { 
+ int a = vr_rev(wire , 32) ; int parity = a >> 255 ; int y = a & ((1 << 255) - 1) ; 
+ if (y >= Q)  { return (0 , vr_zero()) ;  } 
+ int yy = vr_m(y , y) ; int uu = yy - 1 ; int vv = vr_red(vr_m(D , yy) + 1) ; 
+ ;; sqrt(vr_u/v) = vr_u*v^3*(vr_u*v^7)^((q-5)/8)
+ int v2 = vr_m(vv , vv) ; int v3 = vr_m(v2 , vv) ; int v7 = vr_m(vr_m(v3 , v3) , vv) ; 
+ int x = vr_m(vr_m(uu , v3) , vr_pw(vr_m(uu , v7) , (Q - 5) / 8)) ; 
+ int chk = vr_m(vv , vr_m(x , x)) ; 
+ if (chk != vr_red(uu))  { 
+   if (chk != vr_red(- uu))  { return (0 , vr_zero()) ;  } 
+   x = vr_m(x , I) ; 
+  } 
+ if ((x == 0) & (parity == 1))  { return (0 , vr_zero()) ;  } 
+ if ((x & 1) != parity)  { x = Q - x ;  } 
+ return (-1 , (x , y , 1 , vr_m(x , y))) ; 
+ } 
+int vr_encode((int , int , int , int) p)  { 
+ (int x , int y , int z , int t) = p ; 
+ int iz = vr_pw(z , Q - 2) ; 
+ return vr_rev(vr_m(y , iz) | ((vr_m(x , iz) & 1) << 255) , 32) ; 
+ } 
+(int , int) vr_verify(slice pk , slice alpha , slice proof)  { 
+ throw_unless(40 , (vr_bits(pk) == 256) & (vr_bits(proof) == 640) & (vr_bits(alpha) <= 512)) ; 
+ int ywire = pk~vr_ld(256) ; 
+ int gWire = proof~vr_ld(256) ; 
+ int cWire = proof~vr_ld(128) ; 
+ int sWire = proof~vr_ld(256) ; 
+ int c = vr_rev(cWire , 16) ; int s = vr_rev(sWire , 32) ; 
+ throw_unless(41 , s < L) ; 
+ (int yo , var Y) = vr_decode(ywire) ;  (int go , var G) = vr_decode(gWire) ; 
+ throw_unless(42 , yo & go) ; 
+ throw_unless(43 , (~ vr_iszero(Y)) & (~ vr_iszero(G)) & vr_iszero(vr_mul(Y , L)) & vr_iszero(vr_mul(G , L))) ; 
+ int ctr = 0 ; int found = 0 ; var H = vr_zero() ; 
+ while ((ctr < 256) & (~ found))  { 
+   slice a = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_b() , 3 , 8) , 1 , 8) , ywire , 256))) ; 
+   slice suffix = vr_ps(vr_end(vr_u(vr_u(vr_sl(vr_b() , alpha) , ctr , 8) , 0 , 8))) ; 
+   (int h , int unused) = vr_hash2(a , suffix) ; 
+   (int valid , var hPoint) = vr_decode(h) ; 
+   if (valid)  { H = vr_cofactor(hPoint) ; found = ~ vr_iszero(H) ;  } 
+   ctr += 1 ; 
+  } 
+ throw_unless(44 , found) ; 
+ var U = vr_add(vr_mul(vr_base() , s) , vr_neg(vr_mul(Y , c))) ; 
+ var V = vr_add(vr_mul(H , s) , vr_neg(vr_mul(G , c))) ; 
+ slice a = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_u(vr_u(vr_b() , 3 , 8) , 2 , 8) , ywire , 256) , vr_encode(H) , 256) , gWire , 256))) ; 
+ slice tail = vr_ps(vr_end(vr_u(vr_u(vr_u(vr_b() , vr_encode(U) , 256) , vr_encode(V) , 256) , 0 , 8))) ; 
+ (int ch , int unused) = vr_hash2(a , tail) ; 
+ throw_unless(45 , (ch >> 128) == cWire) ; 
+ return vr_hash1(vr_ps(vr_end(vr_u(vr_u(vr_u(vr_u(vr_b() , 3 , 8) , 3 , 8) , vr_encode(vr_cofactor(G)) , 256) , 0 , 8)))) ; 
+ } 
+(int , int) verify_vrf(slice pk , slice alpha , slice proof) method_id  { 
+ return vr_verify(pk , alpha , proof) ; 
+ } 

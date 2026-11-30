@@ -1,0 +1,30 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {Blockchain} from '@ton/sandbox';
+import {beginCell, toNano, Address, Dictionary} from '@ton/core';
+import {exactReceipt} from '../server/stage25-tx-receipt.mjs';
+import {validatePayoutJob} from '../server/stage25-maintenance.mjs';
+const row=t=>({data:t.raw.toBoc().toString('base64'),transaction_id:{lt:String(t.lt),hash:t.hash().toString('base64')}});
+test('exact receipt joins raw outbound and inbound message; unrelated successful transaction never clears journal', async()=>{
+ const b=await Blockchain.create(),a=await b.treasury('receipt-a'),z=await b.treasury('receipt-z');
+ const payload=beginCell().storeUint(0x12345678,32).endCell();
+ const res=await a.send({to:z.address,value:toNano('0.1'),body:payload});
+ const w=res.transactions.find(t=>t.inMessage?.info.type==='external-in');
+ const dest=res.transactions.find(t=>t.inMessage?.info.type==='internal'&&t.inMessage.info.dest.equals(z.address));
+ assert.ok(w&&dest);
+ const rpc={transactions:async(address)=>address.equals(a.address)?[row(w)]:[row(dest)]};
+ const hash=w.inMessage.body.hash().toString('hex'),body=payload.hash().toString('hex');
+ assert.equal((await exactReceipt(rpc,a.address,z.address,hash,body)).status,'confirmed');
+ assert.equal((await exactReceipt(rpc,a.address,z.address,'00'.repeat(32),body)).status,'pending');
+ assert.equal((await exactReceipt(rpc,a.address,z.address,hash,'00'.repeat(32))).status,'failed');
+ const missing={transactions:async(address)=>address.equals(a.address)?[row(w)]:[]};
+ assert.equal((await exactReceipt(missing,a.address,z.address,hash,body)).status,'pending');
+});
+test('maintenance payout receipt requires exact kind, owner, amount and freshness',()=>{
+ const owner=new Address(0,Buffer.alloc(32,1)),now=1000000;
+ const pending=new Map([[4n,beginCell().storeUint(3,8).storeBuffer(owner.hash).storeUint(0,32).storeUint(10000000000n,120).endCell()]]);
+ const j={query:'4',kind:3,owner:owner.toRawString(),amount:'10000000000',trace:'ab'.repeat(32),at:now};
+ assert.ok(validatePayoutJob(j,{pending},now));
+ for(const change of [{kind:2},{owner:'wrong'},{amount:'1'},{at:now-900001},{trace:'0'.repeat(64)}])assert.equal(validatePayoutJob({...j,...change},{pending},now),null);
+ assert.equal(validatePayoutJob(j,{pending:new Map()},now),false);
+});

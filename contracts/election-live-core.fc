@@ -1,0 +1,269 @@
+#include "pof-merkle.fc";
+;; Work state independent from the immutable registration and receipt dictionaries.
+;; Luck snapshot is received from the funded vault in authenticated admission grants.
+(int,int,int,int,int,int,cell,cell,cell,cell,int,int) work_state() {
+ slice s  =  begin_parse(get_work());
+ int timeout  =  s~ld(32); int next_group  =  s~ld(16); int group_count  =  s~ld(16);
+ int processed  =  s~ld(16); int stage  =  s~ld(8); int prev_hash  =  s~ld(256); slice ledger  =  s~load_addr();
+ cell luck  =  s~load_dict(); cell pending  =  s~load_dict(); cell ranked  =  s~load_dict(); cell groups  =  s~load_dict();
+ int epoch  =  s~ld(32); int base  =  s~ld(256);
+ return (timeout,next_group,group_count,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base);
+}
+slice ledger_address() {
+ slice s  =  begin_parse(get_work());
+ s~ld(32); s~ld(16); s~ld(16); s~ld(16); s~ld(8); s~ld(256);
+ return s~load_addr();
+}
+() work_save(int timeout,int next_group,int group_count,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base) impure {
+ cell w  =  begin_cell().st(timeout,32).st(next_group,16).st(group_count,16).st(processed,16).st(stage,8).st(prev_hash,256).store_slice(ledger_address()).store_dict(luck).store_dict(pending).store_dict(ranked).store_dict(groups).st(epoch,32).st(base,256).end_cell();
+ (int id,int starts,int ends,int count,int vc,int phase,int checkpoint,int root,cell members,cell verified,cell code)  =  state();
+ set_data(begin_cell().st(id,32).st(starts,32).st(ends,32).st(count,16).st(vc,16).st(phase,8).st(checkpoint,32).st(root,256).store_dict(members).store_dict(verified).store_ref(code_bundle()).store_ref(w).end_cell());
+}
+(int,int,int,int,int,int,cell,int,int) get_election() method_id {
+ (int timeout,int next_group,int group_count,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base)  =  work_state();
+ return (timeout,next_group,group_count,processed,stage,prev_hash,groups,epoch,base);
+}
+int read_weight(cell luck,int key) {
+ (cell c,int found)  =  lookup(luck,256,key);
+ if (found == 0) { return 1000; }
+ slice s  =  begin_parse(c); int l  =  s~ld(16); throw_unless (90,l <= 3000); return 1000 + l;
+}
+;; Create exactly the same weighted ordered queue as round - policy.mjs.
+cell draw_queue(int seed,int index,cell pool,int n) {
+ int entropy  =  cell_hash(begin_cell().st(0x474c4357,32).st(seed,256).st(index,16).end_cell());
+ cell rest  =  pool; int total  =  0;
+ repeat (n) {
+   (rest,int key,slice v,int found)  =  pop_int(rest,256); throw_unless (90,found);
+   cell entry  =  v~load_ref(); slice e  =  begin_parse(entry);
+   int w  =  e~ld(16); slice beta = begin_parse(e~load_ref()); int first = beta~ld(256); int second = beta~ld(256); cell output = begin_cell().st(first,256).st(second,256).end_cell(); total += w;
+   entropy  =  cell_hash(begin_cell().st(entropy,256).store_slice(std_address(key)).st(w,16).store_ref(output).end_cell());
+ }
+ cell queue  =  null(); int draw  =  0;
+ int max256  =  0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+ repeat (n) {
+   int cut  =  max256 - (((max256 % total) + 1) % total);
+   int nonce  =  0; int x  =  cell_hash(begin_cell().st(0x474c4344,32).st(entropy,256).st(draw,16).st(nonce,32).end_cell());
+   while (x > cut) {
+     nonce += 1; throw_unless (91,nonce <= 16);
+     x  =  cell_hash(begin_cell().st(0x474c4344,32).st(entropy,256).st(draw,16).st(nonce,32).end_cell());
+   }
+   int ticket  =  x % total;
+   rest  =  pool; int selected  =  0; int sw  =  0; int chosen  =  0;
+   while (chosen == 0) {
+     (rest,int key,slice v,int found)  =  pop_int(rest,256); throw_unless (90,found);
+     slice e  =  begin_parse(v~load_ref()); int w  =  e~ld(16);
+     if (ticket < w) { selected  =  key; sw  =  w; chosen  =  1; } else { ticket -= w; }
+   }
+   queue  =  put(queue,16,draw,begin_cell().st(selected,256).end_cell());
+   (pool,int removed)  =  delete_int(pool,256,selected); throw_unless (90,removed);
+   total -= sw; draw += 1;
+ }
+ return queue;
+}
+;; status 0 waiting, 1 open for signature, 2 signed, 3 all silent.
+cell group_cell(int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag,cell authorization,cell roots) {
+ return begin_cell().st(n,8).st(cursor,8).st(status,2).st(deadline,32).st(winner,256).st(anchor,256).store_dict(queue).store_dict(pool).store_ref(begin_cell().st(parent,256).st(published,256).st(bag,256).store_dict(authorization).store_dict(roots).end_cell()).end_cell();
+}
+(int,int,int,int,int,int,cell,cell,int,int,int) group_read(cell c) {
+ slice s  =  begin_parse(c);
+ int n  =  s~ld(8); int cursor  =  s~ld(8); int status  =  s~ld(2); int deadline  =  s~ld(32); int winner  =  s~ld(256); int anchor  =  s~ld(256);
+ cell queue  =  s~load_dict(); cell pool  =  s~load_dict(); slice proof  =  begin_parse(s~load_ref()); int parent  =  proof~ld(256); int published  =  proof~ld(256); int bag  =  proof~ld(256); return (n,cursor,status,deadline,winner,anchor,queue,pool,parent,published,bag);
+}
+cell group_authorization(cell c) {
+ slice s = begin_parse(c); s~ld(8); s~ld(8); s~ld(2); s~ld(32); s~ld(256); s~ld(256); s~load_dict(); s~load_dict();
+ slice p = begin_parse(s~load_ref()); p~ld(256); p~ld(256); p~ld(256); return p~load_dict();
+}
+cell group_roots(cell c) {
+ slice s = begin_parse(c); s~ld(8); s~ld(8); s~ld(2); s~ld(32); s~ld(256); s~ld(256); s~load_dict(); s~load_dict();
+ slice p = begin_parse(s~load_ref()); p~ld(256); p~ld(256); p~ld(256); p~load_dict(); return p~load_dict();
+}
+cell get_block_authorization(int index) method_id {
+ (int timeout,int next_group,int gc,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base) = work_state();
+ (cell c,int found) = lookup(groups,16,index); throw_unless(92,found); return group_authorization(c);
+}
+int candidate(cell queue,int index) { (cell c,int found)  =  lookup(queue,16,index); throw_unless (90,found); slice s  =  begin_parse(c); return s~ld(256); }
+int manifest(int round,int idx,int prev_hash,cell queue,cell pool,int signer,cell roots,int epoch,int timeout) {
+ return cell_hash(begin_cell().st(0x504f4602,32).store_slice(my_address()).st(round,32).st(idx,16).st(prev_hash,256).st(signer,256).store_ref(begin_cell().st(get_shuffle_seed(),256).st(epoch,32).st(timeout,32).store_dict(queue).store_dict(pool).store_ref(roots).end_cell()).end_cell());
+}
+(int,int,int,int,int,int,int,cell,cell,int,int,int) get_group(int index) method_id {
+ (int timeout,int next_group,int gc,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base)  =  work_state();
+ (cell g,int found)  =  lookup(groups,16,index); throw_unless (92,found);
+ (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(g);
+ int expected  =  0;
+ if ((status == 0) & (epoch != 0)) { status  =  1; deadline  =  epoch + timeout; }
+ if (status == 1) {
+   (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code)  =  state();
+   expected  =  manifest(id,index,base,queue,pool,candidate(queue,cursor),group_roots(g),epoch,timeout);
+ }
+ return (n,cursor,status,deadline,winner,anchor,expected,queue,pool,parent,published,bag);
+}
+() election(int op,int sender,slice body) impure {
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code)  =  state();
+ throw_unless (93,phase == 2);
+ (int timeout,int next_group,int gc,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base)  =  work_state();
+ throw_unless (90,(timeout >= 1) & (timeout <= 86400));
+ int seed  =  get_shuffle_seed();
+ if (op == 6) {
+   throw_unless (93,(stage == 0) & (bits(body) == 0) & (refs(body) == 0));
+   work_save(timeout,0,0,0,vc == 0 ? 4 : 1,prev_hash,luck,verified,null(),null(),0,prev_hash);
+   return ();
+ }
+ if (op == 7) {
+   throw_unless (93,(stage == 1) & (bits(body) == 0) & (refs(body) == 0));
+   repeat (32) {
+     if (processed < vc) {
+       (pending,int key,slice v,int found)  =  pop_int(pending,256); throw_unless (90,found);
+       cell beta  =  v~load_ref();
+       int rank  =  cell_hash(begin_cell().st(0x474c4353,32).st(seed,256).store_slice(std_address(key)).end_cell());
+       slice rk  =  begin_parse(begin_cell().st(rank,256).st(key,256).end_cell());
+       ranked  =  put_slice(ranked,512,rk,begin_parse(begin_cell().st(key,256).store_ref(beta).end_cell()));
+       processed += 1;
+     }
+   }
+   if (processed == vc) { stage  =  2; processed  =  0; }
+   work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base);
+   return ();
+ }
+ if (op == 8) {
+   throw_unless (93,(stage == 2) & (bits(body) == 0) & (refs(body) == 0));
+   (cell pending_group,int waiting) = lookup(groups,16,gc);
+   if (waiting) {
+     (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag) = group_read(pending_group);
+     cell partial = group_roots(pending_group);
+     if (is_null(partial)) {
+       partial = begin_cell().st(pof_root(pool,n,1),256).st(pof_root(pool,n,2),256).st(pof_root(pool,n,3),256).end_cell();
+       groups = put(groups,16,gc,group_cell(n,0,0,0,0,0,queue,pool,0,0,0,null(),partial));
+       work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+     }
+     cell roots = begin_cell().store_slice(begin_parse(partial)).store_ref(begin_cell().st(pof_root(pool,n,4),256).st(pof_root(pool,n,5),256).end_cell()).end_cell();
+     groups = put(groups,16,gc,group_cell(n,0,0,0,0,0,queue,pool,0,0,0,null(),roots));
+     gc += 1; processed += n;
+     if (processed == vc) { stage = 3; }
+     work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+   }
+   int n  =  vc - processed; if (n > 19) { n  =  10; }
+   cell pool  =  null();
+   repeat (n) {
+     (ranked,slice rk,slice v,int found)  =  pop_slice(ranked,512); throw_unless (90,found);
+     int key  =  v~ld(256); cell beta  =  v~load_ref();
+     pool  =  put(pool,256,key,begin_cell().st(read_weight(luck,key),16).store_ref(beta).end_cell());
+   }
+   cell queue  =  draw_queue(seed,gc,pool,n);
+   if (n > 10) {
+     groups = put(groups,16,gc,group_cell(n,0,0,0,0,0,queue,pool,0,0,0,null(),null()));
+     work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+   }
+   groups  =  put(groups,16,gc,group_cell(n,0,0,0,0,0,queue,pool,0,0,0,null(),pof_roots(pool,n)));
+   gc += 1; processed += n;
+   if (processed == vc) { stage  =  3; }
+   work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base);
+   return ();
+ }
+ if (op == 19) {
+   ;; Only the canonical vault can link a verified TON Storage bag to an already - published block.
+   slice ledger  =  ledger_address(); (int lwc,int lk)  =  parse_addr(ledger); throw_unless (96,(lwc == 0) & ((sender == lk) | pool_operator_archive(sender)));
+   throw_unless (73,(bits(body) == 272) & (refs(body) == 0)); int idx  =  body~ld(16); int bag_id  =  body~ld(256);
+   (cell record,int found)  =  lookup(groups,16,idx); throw_unless (92,found);
+   (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(record);
+   throw_unless (93,(idx < next_group) & (status == 2) & (published != 0) & (bag_id != 0));
+   if (bag != 0) { throw_unless (95,bag == bag_id); return (); }
+   groups  =  put(groups,16,idx,group_cell(n,cursor,status,deadline,winner,anchor,queue,pool,parent,published,bag_id,group_authorization(record),group_roots(record)));
+   work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+ }
+ if (op == 20) {
+   throw_unless (93,(stage >= 3) & (bits(body) == 16) & (refs(body) == 0));
+   int idx  =  body~ld(16); (cell result,int exists)  =  lookup(groups,16,idx); throw_unless (92,exists);
+   (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(result);
+   throw_unless (93,(idx < next_group) & (status >= 2));
+   cell jobs  =  null(); int slot  =  0;
+   repeat (n) {
+     int event  =  3;
+     if (status == 2) { if (slot == cursor) { event  =  1; } elseif (slot > cursor) { event  =  2; } }
+     jobs  =  put(jobs,256,candidate(queue,slot),begin_cell().st(event,8).end_cell());
+     slot += 1;
+   }
+   slice ledger  =  ledger_address(); builder m  =  begin_cell().st(24,6).store_slice(ledger).st(0,4).st(0,106).st(1,1);
+   send_raw(m.store_ref(begin_cell().st(20,32).st(id,32).store_dict(jobs).end_cell()).end_cell(),64); return ();
+ }
+ if (op == 12) {
+   ;; Derive one settlement event from immutable group outcome, not caller data.
+   throw_unless (93,(stage >= 3) & (bits(body) == 24) & (refs(body) == 0));
+   int idx  =  body~ld(16); int slot  =  body~ld(8);
+   (cell result,int exists)  =  lookup(groups,16,idx); throw_unless (92,exists);
+   (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(result);
+   throw_unless (93,(status >= 2) & (slot < n) & (idx < next_group));
+   int event  =  3; ;; silent
+   if (status == 2) { if (slot == cursor) { event  =  1; } elseif (slot > cursor) { event  =  2; } }
+   slice ledger  =  ledger_address(); throw_unless (96,bits(ledger) == 267);
+   cell receipt  =  begin_cell().st(2,32).st(id,32).st(candidate(queue,slot),256).st(event,8).end_cell();
+   builder m  =  begin_cell().st(24,6).store_slice(ledger).st(0,4).st(0,106).st(1,1);
+   send_raw(m.store_ref(receipt).end_cell(),64);
+   return ();
+ }
+ throw_unless (93,stage == 3);
+ if (op == 9) {
+   ;; One shared epoch: all groups sign concurrently, fixed windows.
+   throw_unless (93,(epoch == 0) & (bits(body) == 0) & (refs(body) == 0));
+   epoch  =  now(); work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+ }
+ if (op == 14) {
+   ;; Ordered publication; signer authorizes manifest independently of other groups.
+   throw_unless (93,(epoch != 0) & (bits(body) == 0) & (refs(body) == 0));
+   (cell g,int found)  =  lookup(groups,16,next_group); throw_unless (92,found);
+   (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(g);
+   throw_unless (93,status >= 2);
+   if (status == 2) {
+     parent  =  prev_hash;
+     cell auth = group_authorization(g); throw_unless(95,is_null(auth) == 0);
+     slice a = begin_parse(auth); int signed_at = a~ld(32); cell sig = a~load_ref();
+     auth = begin_cell().st(signed_at,32).st(now(),32).store_ref(sig).end_cell();
+     published  =  cell_hash(begin_cell().st(0x504f4601,32).st(parent,256).st(anchor,256).store_ref(auth).end_cell());
+     prev_hash  =  published;
+     groups  =  put(groups,16,next_group,group_cell(n,cursor,status,deadline,winner,anchor,queue,pool,parent,published,bag,auth,group_roots(g)));
+   }
+   next_group += 1; if (next_group == gc) { stage  =  4; }
+   work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base); return ();
+ }
+ throw_unless (93,(epoch != 0) & (bits(body) >= 16) & (refs(body) <= 1));
+ int idx  =  body~ld(16);
+ (cell g,int found)  =  lookup(groups,16,idx); throw_unless (92,found);
+ (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag)  =  group_read(g);
+ if (status == 0) { status  =  1; deadline  =  epoch + timeout; }
+ cell auth = group_authorization(g);
+ if (op == 10) {
+   throw_unless (93,(status == 1) & (now() >= deadline) & (bits(body) == 0) & (refs(body) == 0));
+   ;; Catch up any elapsed windows, not 19 separate transactions. No extension by keeper delay.
+   while ((cursor < n) & (now() >= deadline)) { cursor += 1; deadline += timeout; }
+   if (cursor == n) { status  =  3; deadline  =  0; }
+ } elseif (op == 11) {
+   ;; The next scheduled signer does not need a Keeper advancement transaction.
+   ;; Fixed deadlines are never extended; rejected submissions change no state.
+   throw_unless (94,status == 1);
+   while ((cursor < n) & (now() >= deadline)) { cursor += 1; deadline += timeout; }
+   throw_unless (94,cursor < n);
+   throw_unless (94,(now() < deadline) & (sender == candidate(queue,cursor)));
+   throw_unless (73,(bits(body) == 256) & (refs(body) == 1));
+   anchor  =  body~ld(256); throw_unless (95,anchor == manifest(id,idx,base,queue,pool,sender,group_roots(g),epoch,timeout));
+   cell sig = body~load_ref(); slice sig_slice = begin_parse(sig);
+   throw_unless(95,(bits(sig_slice) == 512) & (refs(sig_slice) == 0));
+   (cell v,int exists) = lookup(members,256,sender); throw_unless(95,exists);
+   slice registered = begin_parse(v); int pk = registered~ld(256);
+   throw_unless(95,check_sig(anchor,sig_slice,pk));
+   auth = begin_cell().st(now(),32).store_ref(sig).end_cell();
+   status  =  2; winner  =  sender; deadline  =  0;
+ } else { throw (78); }
+ groups  =  put(groups,16,idx,group_cell(n,cursor,status,deadline,winner,anchor,queue,pool,parent,published,bag,auth,group_roots(g)));
+ work_save(timeout,next_group,gc,processed,stage,prev_hash,luck,pending,ranked,groups,epoch,base);
+}
+
+;; Bounded fast path: one atomic signing-window opening for up to 3 verified
+;; members, using exactly the existing ranking/draw/epoch operations.
+() open_small_election(int sender,slice body) impure {
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ (int timeout,int next_group,int gc,int processed,int stage,int prev_hash,cell luck,cell pending,cell ranked,cell groups,int epoch,int base) = work_state();
+ throw_unless (93,(phase == 2) & (stage == 0) & (vc <= 3) & (bits(body) == 0) & (refs(body) == 0));
+ election(6,sender,body);
+ if (vc > 0) {
+  election(7,sender,body); election(8,sender,body); election(9,sender,body);
+ }
+}

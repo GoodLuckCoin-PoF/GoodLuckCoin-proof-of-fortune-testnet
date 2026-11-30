@@ -1,0 +1,22 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {Address,beginCell,contractAddress} from '@ton/core';
+import {attemptInit,dict256,addrKey} from '../src/stage2-sdk.mjs';
+import {createVrfPreparation} from '../server/stage25-vrf-auto.mjs';
+const code=beginCell().storeUint(123,8).endCell(),art={attempt:{codeHash:code.hash().toString('hex'),codeBoc:code.toBoc().toString('base64')}};
+const owner=new Address(0,Buffer.alloc(32,1)),registry=new Address(0,Buffer.alloc(32,2)),pk=1n,seq=200,id=123;
+const map=dict256(null);map.set(addrKey(owner),beginCell().storeUint(pk,256).storeUint(seq,32).storeUint(0,64).endCell());
+const r={id,start:100,end:1000,phase:0,members:beginCell().storeDictDirect(map).endCell(),verified:null};
+const init=attemptInit(art,registry,owner,id,seq,pk),address=contractAddress(0,init);
+let stage=0,head=199,active=false,reads=0;
+const rpc={account:async a=>{reads++;assert.ok(a.equals(address));return active?{state:'active',code,data:beginCell().storeAddress(owner).storeUint(id,32).storeUint(stage,8).storeUint(seq,32).storeUint(pk,256).endCell()}:{state:'uninitialized'}},head:async()=>head};
+test('keeper prepares only committed attempt, binds fixed seed, never signs proof',async()=>{
+ const plan=createVrfPreparation(),call=()=>plan(rpc,art,registry,r,300);
+ let a=await call();assert.ok(a.to.equals(address));assert.ok(a.init);assert.equal(a.body.beginParse().loadUint(32),1);
+ active=true;a=await call();assert.equal(a.body.beginParse().loadUint(32),1);
+ stage=1;assert.equal(await call(),null);head=200;a=await call();assert.equal(a.body.beginParse().loadUint(32),2);
+ head=1800;assert.equal(await call(),null);
+ for(stage=2;stage<=11;stage++)assert.equal(await call(),null);
+ const previous=reads;assert.equal(await plan(rpc,art,registry,{...r,verified:r.members},300),null);assert.equal(reads,previous);
+ assert.equal(await plan(rpc,art,registry,r,1000),null);
+});
